@@ -98,6 +98,14 @@ struct CachedInventory {
 
 static DETAILED_INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, CachedInventory>>> = OnceLock::new();
 static ACTIVE_DROPS_CACHE: OnceLock<Mutex<HashMap<u64, Vec<ActiveDropGame>>>> = OnceLock::new();
+/// Consecutive empty responses per (steam_id, app_id, context_id). Steam
+/// occasionally answers with an empty 200 payload while throttling; one such
+/// response must not wipe the last known count.
+static ZERO_STREAKS: OnceLock<Mutex<HashMap<(u64, u32, u32), u32>>> = OnceLock::new();
+
+fn zero_streaks() -> &'static Mutex<HashMap<(u64, u32, u32), u32>> {
+    ZERO_STREAKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn get_cache() -> &'static Mutex<HashMap<u64, AccountInventoryInfo>> {
     INVENTORY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -120,6 +128,14 @@ pub fn init_inventory_cache_from_disk() {
     if !loaded.is_empty() {
         if let Ok(mut c) = get_detailed_cache().lock() {
             *c = loaded;
+        }
+    }
+    // Counts are kept separately so the dashboard can show the last known
+    // totals immediately after a restart, before the delayed first check runs.
+    let counts = load_inventory_counts_from_disk();
+    if !counts.is_empty() {
+        if let Ok(mut c) = get_cache().lock() {
+            *c = counts;
         }
     }
 }
@@ -850,6 +866,24 @@ fn save_price_cache_to_disk(map: &HashMap<(u32, String), CachedMarketPrice>) {
 fn inventory_cache_path() -> std::path::PathBuf {
     let base = crate::paths::ensure_data_dir();
     base.join("inventory_cache.json")
+}
+
+fn inventory_counts_path() -> std::path::PathBuf {
+    let base = crate::paths::ensure_data_dir();
+    base.join("inventory_counts.json")
+}
+
+fn load_inventory_counts_from_disk() -> HashMap<u64, AccountInventoryInfo> {
+    let Ok(raw) = std::fs::read_to_string(inventory_counts_path()) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<u64, AccountInventoryInfo>>(&raw).unwrap_or_default()
+}
+
+fn save_inventory_counts_to_disk(map: &HashMap<u64, AccountInventoryInfo>) {
+    if let Ok(json) = serde_json::to_string(map) {
+        let _ = std::fs::write(inventory_counts_path(), json);
+    }
 }
 
 fn load_inventory_cache_from_disk() -> HashMap<u64, CachedInventory> {
@@ -1960,13 +1994,10 @@ async fn fetch_inventory_context_count(
         .get("total_inventory_count")
         .and_then(|value| value.as_u64())
         .unwrap_or(0) as usize;
-    // Steam sometimes answers with an empty `assets` array but a non-zero
-    // `total_inventory_count` while it is rate limiting. Treat that as a
-    // transient failure so the caller can retry instead of caching zero.
-    if count == 0 && total > 0 {
-        return None;
-    }
-    Some(count)
+    // `assets` can be a partial page while Steam is throttling, but
+    // `total_inventory_count` is authoritative. Use whichever is larger so a
+    // partial payload never overwrites a good count with a smaller one.
+    Some(count.max(total))
 }
 
 /// Returns a context count, retrying once when Steam suddenly reports zero
@@ -1983,10 +2014,18 @@ async fn fetch_inventory_context_count_stable(
     username: &str,
 ) -> usize {
     let first = fetch_inventory_context_count(client, steam_id, app_id, context_id).await;
-    if let Some(count) = first {
-        if count > 0 || previous == 0 {
-            return count;
+    // Retry when the response is missing/empty or when it reports a large
+    // sudden drop. Steam returns partial pages while throttling, and caching
+    // one of those would leave the dashboard wrong for the whole poll interval.
+    let needs_retry = match first {
+        None => true,
+        Some(count) => {
+            (count == 0 && previous > 0)
+                || (previous > 0 && count < previous && (previous - count) * 5 > previous)
         }
+    };
+    if !needs_retry {
+        return first.unwrap_or(0);
     }
 
     logger::log_warn(&format!(
@@ -1999,9 +2038,36 @@ async fn fetch_inventory_context_count_stable(
         previous
     ));
     tokio::time::sleep(Duration::from_secs(3)).await;
-    match fetch_inventory_context_count(client, steam_id, app_id, context_id).await {
+    let result = match fetch_inventory_context_count(client, steam_id, app_id, context_id).await {
         Some(count) => count,
-        None => previous,
+        None => first.unwrap_or(previous),
+    };
+
+    // Two empty answers in a row are treated as a real empty inventory, but a
+    // single throttled cycle keeps the previous good count.
+    let key = (steam_id, app_id, context_id);
+    let streak = {
+        let mut map = zero_streaks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = map.entry(key).or_insert(0);
+        if result == 0 && previous > 0 {
+            *entry += 1;
+            *entry
+        } else {
+            *entry = 0;
+            0
+        }
+    };
+
+    if streak == 1 {
+        logger::log_warn(&format!(
+            "[{}] {} inventory still empty after retry; keeping previous count {}",
+            username, label, previous
+        ));
+        previous
+    } else {
+        result
     }
 }
 
@@ -2114,6 +2180,7 @@ pub async fn check_inventory_tracker(
 
     if let Ok(mut c) = get_cache().lock() {
         c.insert(steam_id, info.clone());
+        save_inventory_counts_to_disk(&*c);
     }
 
     Some(info)

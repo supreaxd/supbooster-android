@@ -63,15 +63,31 @@ counts.
 
 A context that suddenly reports zero items while `total_inventory_count` is
 non-zero (a rate-limited partial payload) is retried once before the result
-is cached. If the retry also fails, the previous count is kept.
+is cached. Counts use the larger of `assets.len()` and
+`total_inventory_count`, so a partial page cannot shrink a total. A single
+empty cycle keeps the previous count; only a second consecutive empty answer
+is accepted as a real empty inventory. Counts are persisted to
+`files/data/inventory_counts.json` and loaded on startup, so the dashboard
+shows the last known totals immediately after a restart and the retry guard
+always has a baseline.
 
 ## Dashboard
 
-The NativeActivity UI shows the live service status, each account's status,
-boosted hours and inventory counts. `Servisi başlat` and `Servisi durdur`
-drive the foreground service through JNI; the diagnostic probes are under
-`Tanılama`. The notification continues to show the same status and has a
-`Durdur` action.
+The NativeActivity UI is a compressed version of the desktop app. A fixed top
+bar shows the live status plus Start/Stop/Restart/Import, and a bottom bar
+switches between five tabs: Panel, Drops, Items, Trade and Settings. Every row
+uses wrapped layout, cards collapse by tapping their header, and long section
+titles flow onto a second line instead of clipping. The Panel shows the status
+card, wrapped summary chips and per-account cards; Drops and Items show the
+cached scanner/inventory data; Trade exposes the inventory tracking and
+auto-send settings (auto-send stays disabled, see below).
+
+Settings keeps the desktop theme editor: Dark/Light/System/HyperGlass,
+Nord/Dracula/Solarized/Default presets, custom surface/text/accent colors,
+EN/TR/RU language, compact mode and a 75-160% UI scale. Light mode darkens the
+accent and status colors so labels stay readable on white cards. Changes are
+debounced and persisted through the service. Status and action-log text follow
+the selected language.
 
 ## Known limitations
 
@@ -85,13 +101,16 @@ drive the foreground service through JNI; the diagnostic probes are under
   `telegram_enabled=false` in the config. When enabling it, only one process
   may poll a bot token at a time (do not run the Windows/Linux app with the
   same token simultaneously).
-- The dashboard covers status, start/stop and inventory. QR login,
-  per-account editing and trade management screens are not built yet.
+- QR login, per-account editing and trade management screens are not built
+  yet. The five tabs cover status, drops, inventory, trade settings and the
+  theme/settings editor.
 - The notification bridge writes to the app log; card/drop alerts are not
   shown as separate Android notifications yet.
 - Credentials are encrypted with an app-local key, not the Android Keystore
-  yet. SAF import is available; SAF export/backup and a signed release APK
-  with CI are next.
+  yet. SAF import is available; SAF export/backup and CI are next. Release
+  signing is wired through an optional `keystore.properties`, but no keystore
+  has been generated yet, so `assembleRelease` currently falls back to debug
+  signing.
 
 ## Build (production APK)
 
@@ -105,6 +124,26 @@ $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.21.102-hotspot'
 ```
 
 The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+Version is `1.5.1` (`versionCode` 10501), matching the desktop release.
+
+### Release build and signing
+
+Generate a keystore once (keep it outside the repository) and create a
+gitignored `keystore.properties` in the project root:
+
+```properties
+storeFile=release/supbooster-release.jks
+storePassword=...
+keyAlias=supbooster
+keyPassword=...
+```
+
+Then run `:app:assembleRelease`. The output is
+`app/build/outputs/apk/release/app-release.apk`. Verify it with
+`apksigner verify --print-certs`. Switching from the debug-signed install to
+the release key requires one uninstall (`adb uninstall
+com.supreaxd.supbooster`), which also deletes the app-private config, so
+export it first.
 
 ### Install and provision a config
 

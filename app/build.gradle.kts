@@ -1,27 +1,42 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
 
-val cargoProfile = (project.findProperty("cargoProfile") as String?) ?: "debug"
-val cargoArgs = mutableListOf(
-    "cargo", "ndk",
-    "-t", "arm64-v8a",
-    "-o", "app/src/main/jniLibs",
-    "build",
-    "-p", "supbooster-android",
-)
-if (cargoProfile == "release") {
-    cargoArgs.add("--release")
-}
+// Builds the Rust library for one Gradle variant. Debug builds stay fast;
+// release builds use the optimized Cargo profile (LTO, stripped).
+fun registerCargoBuild(name: String, release: Boolean) =
+    tasks.register<Exec>(name) {
+        workingDir = rootProject.projectDir
+        environment("ANDROID_HOME", System.getenv("ANDROID_HOME") ?: "C:\\Android\\Sdk")
+        environment(
+            "ANDROID_NDK_HOME",
+            System.getenv("ANDROID_NDK_HOME") ?: "C:\\Android\\Sdk\\ndk\\27.2.12479018"
+        )
+        commandLine(
+            listOf(
+                "cargo", "ndk",
+                "-t", "arm64-v8a",
+                "-o", "app/src/main/jniLibs",
+                "build",
+                "-p", "supbooster-android",
+            ) + if (release) listOf("--release") else emptyList()
+        )
+    }
 
-val cargoBuild = tasks.register<Exec>("cargoBuild") {
-    workingDir = rootProject.projectDir
-    environment("ANDROID_HOME", System.getenv("ANDROID_HOME") ?: "C:\\Android\\Sdk")
-    environment(
-        "ANDROID_NDK_HOME",
-        System.getenv("ANDROID_NDK_HOME") ?: "C:\\Android\\Sdk\\ndk\\27.2.12479018"
-    )
-    commandLine(cargoArgs)
+val cargoBuildDebug = registerCargoBuild("cargoBuildDebug", release = false)
+val cargoBuildRelease = registerCargoBuild("cargoBuildRelease", release = true)
+
+// Optional release signing. Keep keystore.properties and the .jks outside the
+// repository; when they are absent the release build falls back to debug
+// signing so a local build still works.
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties()
+val hasReleaseKeystore = keystorePropertiesFile.exists()
+if (hasReleaseKeystore) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 
 android {
@@ -33,11 +48,22 @@ android {
         applicationId = "com.supreaxd.supbooster"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 10501
+        versionName = "1.5.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
         }
     }
 
@@ -47,6 +73,11 @@ android {
         }
         release {
             isMinifyEnabled = false
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -66,6 +97,9 @@ android {
     }
 }
 
-tasks.named("preBuild").configure {
-    dependsOn(cargoBuild)
+tasks.configureEach {
+    when (name) {
+        "preDebugBuild" -> dependsOn(cargoBuildDebug)
+        "preReleaseBuild" -> dependsOn(cargoBuildRelease)
+    }
 }

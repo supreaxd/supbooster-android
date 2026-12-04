@@ -4192,6 +4192,7 @@ dependencies = [
  "jni 0.21.1",
  "log",
  "supbooster-core",
+ "tokio",
  "winit",
 ]
 

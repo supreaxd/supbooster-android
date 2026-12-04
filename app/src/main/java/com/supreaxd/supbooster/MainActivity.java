@@ -84,6 +84,17 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /** Called from the Rust dashboard through JNI. */
+    public static void openBatterySettings(Context context) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+        } catch (Exception e) {
+            Log.e(TAG, "Unable to open battery settings", e);
+        }
+    }
+
     /** Called from the Rust dashboard through JNI. Opens the SAF picker. */
     public static void importConfig(Context context) {
         if (!(context instanceof android.app.Activity)) {

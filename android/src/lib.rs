@@ -1,11 +1,10 @@
 #![allow(non_snake_case)]
 
-use std::sync::{Arc, Mutex};
-
-use eframe::egui;
+use supbooster_core::data::{ActiveDropGame, AppSettings};
 
 #[cfg(target_os = "android")]
 mod service;
+mod ui;
 
 #[cfg(target_os = "android")]
 #[derive(Clone)]
@@ -78,6 +77,10 @@ impl ServiceController {
     fn import_config(&self) -> Result<(), String> {
         self.call("importConfig")
     }
+
+    fn battery_settings(&self) -> Result<(), String> {
+        self.call("openBatterySettings")
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -97,180 +100,31 @@ impl ServiceController {
     fn import_config(&self) -> Result<(), String> {
         Err("Android only".to_string())
     }
-}
 
-type Controller = ServiceController;
-
-struct AccountRow {
-    username: String,
-    status: String,
-    hours_boosted: f64,
-    total_items: Option<usize>,
-    card_count: Option<usize>,
-}
-
-pub struct PocApp {
-    text: String,
-    status: Arc<Mutex<Vec<String>>>,
-    controller: Option<Controller>,
-}
-
-impl PocApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, controller: Option<Controller>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        Self {
-            text: String::new(),
-            status: Arc::new(Mutex::new(vec![
-                "Hazır. Servis durumu her saniye yenilenir.".to_string(),
-            ])),
-            controller,
-        }
-    }
-
-    fn push_status(&self, line: impl Into<String>) {
-        self.status.lock().unwrap().push(line.into());
-    }
-
-    fn run_probe<F>(&self, ctx: &egui::Context, label: &'static str, probe: F)
-    where
-        F: FnOnce() -> Result<String, String> + Send + 'static,
-    {
-        self.push_status(format!("{label}: çalışıyor..."));
-        let status = Arc::clone(&self.status);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = probe();
-            let line = match result {
-                Ok(value) => format!("{label}: OK — {value}"),
-                Err(error) => format!("{label}: HATA — {error}"),
-            };
-            status.lock().unwrap().push(line);
-            ctx.request_repaint();
-        });
+    fn battery_settings(&self) -> Result<(), String> {
+        Err("Android only".to_string())
     }
 }
 
-impl eframe::App for PocApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep the service status fresh while the app is in the foreground.
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // Leave room for the Android status bar; winit does not expose
-            // safe-area insets yet.
-            ui.add_space(32.0);
-            ui.heading("SupBoost");
-            ui.label("Samsung SM-A245F · Android 14 · arm64-v8a");
-            ui.separator();
-
-            ui.label(
-                egui::RichText::new(format!("Durum: {}", service_status()))
-                    .size(18.0)
-                    .strong(),
-            );
-
-            let message = config_message();
-            if !message.is_empty() {
-                ui.label(
-                    egui::RichText::new(message).color(egui::Color32::from_rgb(120, 200, 255)),
-                );
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                let start = ui.add_enabled(
-                    self.controller.is_some(),
-                    egui::Button::new("Servisi başlat"),
-                );
-                if start.clicked() {
-                    if let Some(controller) = &self.controller {
-                        match controller.start() {
-                            Ok(()) => self.push_status("Servis başlatıldı."),
-                            Err(error) => self.push_status(format!("Başlatma hatası: {error}")),
-                        }
-                    }
-                }
-
-                let stop = ui.add_enabled(
-                    self.controller.is_some(),
-                    egui::Button::new("Servisi durdur"),
-                );
-                if stop.clicked() {
-                    if let Some(controller) = &self.controller {
-                        match controller.stop() {
-                            Ok(()) => self.push_status("Servis durduruldu."),
-                            Err(error) => self.push_status(format!("Durdurma hatası: {error}")),
-                        }
-                    }
-                }
-
-                let import = ui.add_enabled(
-                    self.controller.is_some(),
-                    egui::Button::new("Yapılandırma içe aktar"),
-                );
-                if import.clicked() {
-                    if let Some(controller) = &self.controller {
-                        match controller.import_config() {
-                            Ok(()) => self.push_status("Dosya seçici açıldı."),
-                            Err(error) => self.push_status(format!("İçe aktarma hatası: {error}")),
-                        }
-                    }
-                }
-            });
-
-            ui.separator();
-            ui.label("Hesaplar:");
-            let accounts = account_views();
-            if accounts.is_empty() {
-                ui.label("Henüz hesap yüklenmedi.");
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for account in accounts {
-                            let inventory = match (account.total_items, account.card_count) {
-                                (Some(total), Some(cards)) => {
-                                    format!(" · {total} item ({cards} kart)")
-                                }
-                                _ => String::new(),
-                            };
-                            ui.label(format!(
-                                "{} — {}{} · {:.1} sa",
-                                account.username, account.status, inventory, account.hours_boosted
-                            ));
-                        }
-                    });
-            }
-
-            ui.separator();
-            egui::CollapsingHeader::new("Tanılama").show(ui, |ui| {
-                ui.label("Yumuşak klavye testi:");
-                ui.text_edit_singleline(&mut self.text);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Steam CM bağlantısı").clicked() {
-                        self.run_probe(ctx, "CM", supbooster_core::steam_cm_probe);
-                    }
-                    if ui.button("Steam HTTPS testi").clicked() {
-                        self.run_probe(ctx, "HTTPS", supbooster_core::https_probe);
-                    }
-                    if ui.button("Temizle").clicked() {
-                        self.status.lock().unwrap().clear();
-                    }
-                });
-
-                ui.separator();
-                ui.label("Sonuçlar:");
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        for line in self.status.lock().unwrap().iter() {
-                            ui.label(line);
-                        }
-                    });
-            });
-        });
-    }
+pub(crate) struct AccountRow {
+    pub steam_id: u64,
+    pub username: String,
+    pub status: String,
+    pub hours_boosted: f64,
+    pub total_items: Option<usize>,
+    pub card_count: Option<usize>,
+    pub cs2_items: Option<usize>,
+    pub tf2_items: Option<usize>,
+    pub last_checked: Option<String>,
 }
 
-fn service_status() -> String {
+#[derive(Default, Clone, Copy)]
+pub(crate) struct BusyState {
+    pub inventory: bool,
+    pub drops: bool,
+}
+
+pub(crate) fn service_status() -> String {
     #[cfg(target_os = "android")]
     {
         service::status()
@@ -281,17 +135,21 @@ fn service_status() -> String {
     }
 }
 
-fn account_views() -> Vec<AccountRow> {
+pub(crate) fn account_views() -> Vec<AccountRow> {
     #[cfg(target_os = "android")]
     {
         service::account_views()
             .into_iter()
             .map(|account| AccountRow {
+                steam_id: account.steam_id,
                 username: account.username,
                 status: account.status,
                 hours_boosted: account.hours_boosted,
                 total_items: account.total_items,
                 card_count: account.card_count,
+                cs2_items: account.cs2_items,
+                tf2_items: account.tf2_items,
+                last_checked: account.last_checked,
             })
             .collect()
     }
@@ -301,7 +159,14 @@ fn account_views() -> Vec<AccountRow> {
     }
 }
 
-fn config_message() -> String {
+pub(crate) fn active_drops(steam_id: u64) -> Vec<ActiveDropGame> {
+    if steam_id == 0 {
+        return Vec::new();
+    }
+    supbooster_core::inventory::get_cached_active_drops(steam_id)
+}
+
+pub(crate) fn config_message() -> String {
     #[cfg(target_os = "android")]
     {
         service::config_message()
@@ -312,11 +177,66 @@ fn config_message() -> String {
     }
 }
 
+pub(crate) fn load_settings() -> AppSettings {
+    #[cfg(target_os = "android")]
+    {
+        service::ui_settings()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        AppSettings::default()
+    }
+}
+
+pub(crate) fn save_settings(settings: &AppSettings) {
+    #[cfg(target_os = "android")]
+    {
+        if let Err(error) = service::save_ui_settings(settings) {
+            log::warn!("Could not save UI settings: {error}");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = settings;
+    }
+}
+
+pub(crate) fn restart_worker() {
+    #[cfg(target_os = "android")]
+    service::restart();
+}
+
+pub(crate) fn refresh_inventory() {
+    #[cfg(target_os = "android")]
+    service::refresh_inventories();
+}
+
+pub(crate) fn scan_active_drops() {
+    #[cfg(target_os = "android")]
+    service::scan_active_drops();
+}
+
+pub(crate) fn busy_state() -> BusyState {
+    #[cfg(target_os = "android")]
+    {
+        let (inventory, drops) = service::busy();
+        BusyState { inventory, drops }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        BusyState::default()
+    }
+}
+
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     service::init_logger();
     log::info!("SupBoost Android app starting");
+
+    if let Some(path) = app.internal_data_path() {
+        service::init_paths(path.to_string_lossy().to_string());
+    }
 
     let controller = ServiceController::new(app.clone());
     let mut options = eframe::NativeOptions::default();
@@ -328,7 +248,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     eframe::run_native(
         "SupBoost",
         options,
-        Box::new(move |cc| Ok(Box::new(PocApp::new(cc, Some(controller))))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, Some(controller))))),
     )
     .unwrap();
 }
