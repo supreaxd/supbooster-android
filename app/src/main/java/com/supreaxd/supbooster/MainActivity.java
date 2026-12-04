@@ -1,6 +1,7 @@
 package com.supreaxd.supbooster;
 
 import android.app.NativeActivity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -47,15 +48,29 @@ public class MainActivity extends NativeActivity {
     }
 
     private void startBoosterService() {
-        Intent service = new Intent(this, BoosterService.class);
+        startBooster(this);
+    }
+
+    /** Called from the Rust dashboard through JNI. */
+    public static void startBooster(Context context) {
+        Intent service = new Intent(context, BoosterService.class);
         try {
             if (Build.VERSION.SDK_INT >= 26) {
-                startForegroundService(service);
+                context.startForegroundService(service);
             } else {
-                startService(service);
+                context.startService(service);
             }
         } catch (Exception e) {
             Log.e(TAG, "Unable to start BoosterService", e);
+        }
+    }
+
+    /** Called from the Rust dashboard through JNI. */
+    public static void stopBooster(Context context) {
+        try {
+            context.stopService(new Intent(context, BoosterService.class));
+        } catch (Exception e) {
+            Log.e(TAG, "Unable to stop BoosterService", e);
         }
     }
 }

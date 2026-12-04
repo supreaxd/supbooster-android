@@ -61,6 +61,18 @@ payloads when several accounts hit the endpoint at the same moment right
 after login, so the delay and stagger make the first check report real
 counts.
 
+A context that suddenly reports zero items while `total_inventory_count` is
+non-zero (a rate-limited partial payload) is retried once before the result
+is cached. If the retry also fails, the previous count is kept.
+
+## Dashboard
+
+The NativeActivity UI shows the live service status, each account's status,
+boosted hours and inventory counts. `Servisi başlat` and `Servisi durdur`
+drive the foreground service through JNI; the diagnostic probes are under
+`Tanılama`. The notification continues to show the same status and has a
+`Durdur` action.
+
 ## Known limitations
 
 - Auto-send/trade offers are disabled in the Android config
@@ -73,7 +85,8 @@ counts.
   `telegram_enabled=false` in the config. When enabling it, only one process
   may poll a bot token at a time (do not run the Windows/Linux app with the
   same token simultaneously).
-- `qr_auth` and `account_health` are ported but have no Android UI yet.
+- The dashboard covers status, start/stop and inventory. QR login,
+  per-account editing and trade management screens are not built yet.
 - The notification bridge writes to the app log; card/drop alerts are not
   shown as separate Android notifications yet.
 - Credentials are encrypted with an app-local key, not the Android Keystore

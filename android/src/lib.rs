@@ -7,19 +7,115 @@ use eframe::egui;
 #[cfg(target_os = "android")]
 mod service;
 
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+pub struct ServiceController {
+    app: winit::platform::android::activity::AndroidApp,
+}
+
+#[cfg(target_os = "android")]
+impl ServiceController {
+    fn new(app: winit::platform::android::activity::AndroidApp) -> Self {
+        Self { app }
+    }
+
+    fn call(&self, method: &str) -> Result<(), String> {
+        use jni::objects::{JClass, JObject};
+        use jni::JavaVM;
+
+        let vm = unsafe { JavaVM::from_raw(self.app.vm_as_ptr() as *mut jni::sys::JavaVM) }
+            .map_err(|error| format!("JavaVM: {error}"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .map_err(|error| format!("JNIEnv: {error}"))?;
+        let activity =
+            unsafe { JObject::from_raw(self.app.activity_as_ptr() as jni::sys::jobject) };
+
+        // Resolve the app class through the activity's own class loader; a bare
+        // FindClass from the NativeActivity thread is not guaranteed to see
+        // application classes.
+        let loader = env
+            .call_method(
+                &activity,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| format!("getClassLoader: {error}"))?;
+        let class_name = env
+            .new_string("com.supreaxd.supbooster.MainActivity")
+            .map_err(|error| format!("class name: {error}"))?;
+        let class = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[(&class_name).into()],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| format!("loadClass: {error}"))?;
+        let class = JClass::from(class);
+
+        env.call_static_method(
+            &class,
+            method,
+            "(Landroid/content/Context;)V",
+            &[(&activity).into()],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{method}: {error}"))
+    }
+
+    fn start(&self) -> Result<(), String> {
+        self.call("startBooster")
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        self.call("stopBooster")
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Clone)]
+pub struct ServiceController;
+
+#[cfg(not(target_os = "android"))]
+impl ServiceController {
+    fn start(&self) -> Result<(), String> {
+        Err("Android only".to_string())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        Err("Android only".to_string())
+    }
+}
+
+type Controller = ServiceController;
+
+struct AccountRow {
+    username: String,
+    status: String,
+    hours_boosted: f64,
+    total_items: Option<usize>,
+    card_count: Option<usize>,
+}
+
 pub struct PocApp {
     text: String,
     status: Arc<Mutex<Vec<String>>>,
+    controller: Option<Controller>,
 }
 
 impl PocApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, controller: Option<Controller>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         Self {
             text: String::new(),
             status: Arc::new(Mutex::new(vec![
-                "Hazır. Klavyeyi ve Steam bağlantısını test edebilirsin.".to_string(),
+                "Hazır. Servis durumu her saniye yenilenir.".to_string(),
             ])),
+            controller,
         }
     }
 
@@ -56,36 +152,91 @@ impl eframe::App for PocApp {
             ui.add_space(32.0);
             ui.heading("SupBoost");
             ui.label("Samsung SM-A245F · Android 14 · arm64-v8a");
-            ui.label(format!("Arka plan servisi: {}", service_status()));
             ui.separator();
 
-            ui.label("Yumuşak klavye testi:");
-            ui.text_edit_singleline(&mut self.text);
-            ui.label(if self.text.is_empty() {
-                "(bir şey yaz)"
-            } else {
-                self.text.as_str()
-            });
-            ui.separator();
+            ui.label(
+                egui::RichText::new(format!("Durum: {}", service_status()))
+                    .size(18.0)
+                    .strong(),
+            );
 
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Steam CM bağlantısı").clicked() {
-                    self.run_probe(ctx, "CM", supbooster_core::steam_cm_probe);
+                let start = ui.add_enabled(
+                    self.controller.is_some(),
+                    egui::Button::new("Servisi başlat"),
+                );
+                if start.clicked() {
+                    if let Some(controller) = &self.controller {
+                        match controller.start() {
+                            Ok(()) => self.push_status("Servis başlatıldı."),
+                            Err(error) => self.push_status(format!("Başlatma hatası: {error}")),
+                        }
+                    }
                 }
-                if ui.button("Steam HTTPS testi").clicked() {
-                    self.run_probe(ctx, "HTTPS", supbooster_core::https_probe);
-                }
-                if ui.button("Temizle").clicked() {
-                    self.status.lock().unwrap().clear();
+
+                let stop = ui.add_enabled(
+                    self.controller.is_some(),
+                    egui::Button::new("Servisi durdur"),
+                );
+                if stop.clicked() {
+                    if let Some(controller) = &self.controller {
+                        match controller.stop() {
+                            Ok(()) => self.push_status("Servis durduruldu."),
+                            Err(error) => self.push_status(format!("Durdurma hatası: {error}")),
+                        }
+                    }
                 }
             });
 
             ui.separator();
-            ui.label("Sonuçlar:");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for line in self.status.lock().unwrap().iter() {
-                    ui.label(line);
-                }
+            ui.label("Hesaplar:");
+            let accounts = account_views();
+            if accounts.is_empty() {
+                ui.label("Henüz hesap yüklenmedi.");
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for account in accounts {
+                            let inventory = match (account.total_items, account.card_count) {
+                                (Some(total), Some(cards)) => {
+                                    format!(" · {total} item ({cards} kart)")
+                                }
+                                _ => String::new(),
+                            };
+                            ui.label(format!(
+                                "{} — {}{} · {:.1} sa",
+                                account.username, account.status, inventory, account.hours_boosted
+                            ));
+                        }
+                    });
+            }
+
+            ui.separator();
+            egui::CollapsingHeader::new("Tanılama").show(ui, |ui| {
+                ui.label("Yumuşak klavye testi:");
+                ui.text_edit_singleline(&mut self.text);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Steam CM bağlantısı").clicked() {
+                        self.run_probe(ctx, "CM", supbooster_core::steam_cm_probe);
+                    }
+                    if ui.button("Steam HTTPS testi").clicked() {
+                        self.run_probe(ctx, "HTTPS", supbooster_core::https_probe);
+                    }
+                    if ui.button("Temizle").clicked() {
+                        self.status.lock().unwrap().clear();
+                    }
+                });
+
+                ui.separator();
+                ui.label("Sonuçlar:");
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for line in self.status.lock().unwrap().iter() {
+                            ui.label(line);
+                        }
+                    });
             });
         });
     }
@@ -102,12 +253,33 @@ fn service_status() -> String {
     }
 }
 
+fn account_views() -> Vec<AccountRow> {
+    #[cfg(target_os = "android")]
+    {
+        service::account_views()
+            .into_iter()
+            .map(|account| AccountRow {
+                username: account.username,
+                status: account.status,
+                hours_boosted: account.hours_boosted,
+                total_items: account.total_items,
+                card_count: account.card_count,
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Vec::new()
+    }
+}
+
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     service::init_logger();
-    log::info!("SupBoost Android POC starting");
+    log::info!("SupBoost Android app starting");
 
+    let controller = ServiceController::new(app.clone());
     let mut options = eframe::NativeOptions::default();
     options.event_loop_builder = Some(Box::new(move |builder| {
         use winit::platform::android::EventLoopBuilderExtAndroid;
@@ -115,9 +287,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     }));
 
     eframe::run_native(
-        "SupBoost POC",
+        "SupBoost",
         options,
-        Box::new(|cc| Ok(Box::new(PocApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PocApp::new(cc, Some(controller))))),
     )
     .unwrap();
 }

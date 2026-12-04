@@ -1932,6 +1932,79 @@ pub async fn execute_bulk_sell(
     }
 }
 
+/// Fetches one inventory context and returns its asset count.
+///
+/// `None` means the request or JSON parse failed; `Some(0)` is a valid empty
+/// inventory.
+async fn fetch_inventory_context_count(
+    client: &reqwest::Client,
+    steam_id: u64,
+    app_id: u32,
+    context_id: u32,
+) -> Option<usize> {
+    let url = format!(
+        "https://steamcommunity.com/inventory/{}/{}/{}?l=english&count=500",
+        steam_id, app_id, context_id
+    );
+    let response = client.get(&url).send().await.ok()?;
+    let json = response.json::<serde_json::Value>().await.ok()?;
+    if json.get("success").and_then(|value| value.as_bool()) == Some(false) {
+        return None;
+    }
+    let count = json
+        .get("assets")
+        .and_then(|assets| assets.as_array())
+        .map(|assets| assets.len())
+        .unwrap_or(0);
+    let total = json
+        .get("total_inventory_count")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as usize;
+    // Steam sometimes answers with an empty `assets` array but a non-zero
+    // `total_inventory_count` while it is rate limiting. Treat that as a
+    // transient failure so the caller can retry instead of caching zero.
+    if count == 0 && total > 0 {
+        return None;
+    }
+    Some(count)
+}
+
+/// Returns a context count, retrying once when Steam suddenly reports zero
+/// items for an inventory that previously had items. This happens when several
+/// workers hit the community inventory endpoint at the same time (for example
+/// right after a service restart) and Steam answers with an empty payload.
+async fn fetch_inventory_context_count_stable(
+    client: &reqwest::Client,
+    steam_id: u64,
+    app_id: u32,
+    context_id: u32,
+    previous: usize,
+    label: &str,
+    username: &str,
+) -> usize {
+    let first = fetch_inventory_context_count(client, steam_id, app_id, context_id).await;
+    if let Some(count) = first {
+        if count > 0 || previous == 0 {
+            return count;
+        }
+    }
+
+    logger::log_warn(&format!(
+        "[{}] {} inventory returned {} item(s) but previously had {}; retrying once...",
+        username,
+        label,
+        first
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "no".to_string()),
+        previous
+    ));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    match fetch_inventory_context_count(client, steam_id, app_id, context_id).await {
+        Some(count) => count,
+        None => previous,
+    }
+}
+
 pub async fn check_inventory_tracker(
     username: String,
     steam_id: u64,
@@ -1943,47 +2016,44 @@ pub async fn check_inventory_tracker(
 
     let client = build_http_client(proxy_url);
 
-    // 1. Steam Topluluk Envanteri (753/6 - Kartlar, Rozetler)
-    let steam_cards_url = format!(
-        "https://steamcommunity.com/inventory/{}/753/6?l=english&count=500",
-        steam_id
-    );
-    let mut card_count = 0;
-    if let Ok(resp) = client.get(&steam_cards_url).send().await {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
-                card_count = assets.len();
-            }
-        }
-    }
+    let previous = get_account_inventory(steam_id);
+    let previous_cards = previous.as_ref().map(|info| info.card_count).unwrap_or(0);
+    let previous_cs2 = previous.as_ref().map(|info| info.cs2_items).unwrap_or(0);
+    let previous_tf2 = previous.as_ref().map(|info| info.tf2_items).unwrap_or(0);
 
-    // 2. CS2 Envanteri (730/2)
-    let cs2_url = format!(
-        "https://steamcommunity.com/inventory/{}/730/2?l=english&count=500",
-        steam_id
-    );
-    let mut cs2_count = 0;
-    if let Ok(resp) = client.get(&cs2_url).send().await {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
-                cs2_count = assets.len();
-            }
-        }
-    }
-
-    // 3. TF2 Envanteri (440/2)
-    let tf2_url = format!(
-        "https://steamcommunity.com/inventory/{}/440/2?l=english&count=500",
-        steam_id
-    );
-    let mut tf2_count = 0;
-    if let Ok(resp) = client.get(&tf2_url).send().await {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(assets) = json.get("assets").and_then(|a| a.as_array()) {
-                tf2_count = assets.len();
-            }
-        }
-    }
+    // 1. Steam Community inventory (753/6 - cards, badges)
+    // 2. CS2 inventory (730/2)
+    // 3. TF2 inventory (440/2)
+    let card_count = fetch_inventory_context_count_stable(
+        &client,
+        steam_id,
+        753,
+        6,
+        previous_cards,
+        "cards",
+        &username,
+    )
+    .await;
+    let cs2_count = fetch_inventory_context_count_stable(
+        &client,
+        steam_id,
+        730,
+        2,
+        previous_cs2,
+        "CS2",
+        &username,
+    )
+    .await;
+    let tf2_count = fetch_inventory_context_count_stable(
+        &client,
+        steam_id,
+        440,
+        2,
+        previous_tf2,
+        "TF2",
+        &username,
+    )
+    .await;
 
     let total = card_count + cs2_count + tf2_count;
     let now_str = chrono::Local::now().format("%H:%M:%S").to_string();

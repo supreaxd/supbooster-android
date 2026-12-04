@@ -141,3 +141,51 @@ pub fn status() -> String {
     }
     parts.join(" · ")
 }
+
+/// A UI-friendly snapshot of one account.
+pub struct AccountView {
+    pub username: String,
+    pub status: String,
+    pub hours_boosted: f64,
+    pub total_items: Option<usize>,
+    pub card_count: Option<usize>,
+}
+
+/// Returns a snapshot for the NativeActivity dashboard. The UI and the worker
+/// share the process, so the in-memory inventory cache is available here.
+pub fn account_views() -> Vec<AccountView> {
+    let runtime_accounts = match accounts().lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return Vec::new(),
+    };
+
+    runtime_accounts
+        .iter()
+        .map(|account| {
+            let account = account.lock().unwrap();
+            let inventory = supbooster_core::inventory::get_account_inventory(account.steam_id);
+            AccountView {
+                username: account.username.clone(),
+                status: status_label(&account.status),
+                hours_boosted: account.hours_boosted,
+                total_items: inventory.as_ref().map(|info| info.total_items),
+                card_count: inventory.as_ref().map(|info| info.card_count),
+            }
+        })
+        .collect()
+}
+
+fn status_label(status: &AccountStatus) -> String {
+    match status {
+        AccountStatus::Idle => "durdu".to_string(),
+        AccountStatus::Connecting => "bağlanıyor".to_string(),
+        AccountStatus::AwaitingSteamGuard { .. } => "Steam Guard bekleniyor".to_string(),
+        AccountStatus::Boosting => "boosting".to_string(),
+        AccountStatus::PausedForGame { app_name, .. } => format!("oyunda: {app_name}"),
+        AccountStatus::Reconnecting {
+            attempt,
+            retry_in_secs,
+        } => format!("yeniden bağlanıyor ({attempt}, {retry_in_secs}s)"),
+        AccountStatus::Error(error) => format!("hata: {error}"),
+    }
+}
