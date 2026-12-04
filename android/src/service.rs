@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use supbooster_core::data::{Account, AccountStatus, AppConfig};
-use supbooster_core::{discord, logger, paths, steam};
+use supbooster_core::{discord, logger, paths, steam, telegram};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACCOUNTS: OnceLock<Mutex<Vec<Arc<Mutex<Account>>>>> = OnceLock::new();
@@ -67,6 +67,13 @@ pub fn start(files_dir: String) {
     logger::log_info(&format!(
         "Starting {account_count} account worker(s) from the Android config"
     ));
+
+    // Give the ported Telegram module the live account list so remote commands
+    // and inventory auto-send can resolve accounts. `init_telegram_bot` is a
+    // no-op unless `telegram_enabled` is set in the config.
+    telegram::register_accounts_for_bot(runtime_accounts.clone());
+    telegram::init_telegram_bot();
+
     for account in &runtime_accounts {
         steam::start_boost(account.clone());
     }

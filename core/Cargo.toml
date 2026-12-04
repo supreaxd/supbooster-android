@@ -11,6 +11,11 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "http2",
     "charset",
     "rustls",
+    "cookies",
+    "gzip",
+    "deflate",
+    "socks",
+    "multipart",
 ] }
 rustls = "0.23"
 webpki-roots = "1"
@@ -29,3 +34,5 @@ chacha20poly1305 = "0.10"
 getrandom = "0.2"
 hmac = "0.12"
 sha1 = "0.10"
+qrcode = "0.15.0"
+image = { version = "0.25", default-features = false, features = ["png"] }

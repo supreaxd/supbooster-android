@@ -2,6 +2,7 @@ use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+pub mod account_health;
 pub mod crypto;
 pub mod data;
 pub mod debug_log;
@@ -11,10 +12,13 @@ pub mod http_client;
 pub mod i18n;
 pub mod inventory;
 pub mod logger;
+pub mod notifications;
 pub mod paths;
+pub mod qr_auth;
 pub mod steam;
 pub mod system_priority;
 pub mod telegram;
+pub mod trade_rules;
 
 /// Opens a TCP connection to a Steam CM host. This exercises DNS,
 /// IPv4/IPv6 resolution and outbound TCP without pulling in the whole Steam

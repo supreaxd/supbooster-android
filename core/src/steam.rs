@@ -694,6 +694,12 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
             let inv_proxy = proxy_url.clone();
             let inv_backup = backup_proxy_url.clone();
             tokio::spawn(async move {
+                // Steam returns empty inventory payloads when several accounts
+                // hit the endpoint immediately after login. Wait for the
+                // session to settle and stagger the accounts so the first
+                // check reports real counts instead of zeros.
+                let stagger_secs = 60 + (my_steam_id % 30);
+                tokio::time::sleep(Duration::from_secs(stagger_secs)).await;
                 let chosen = crate::inventory::pick_working_proxy(inv_proxy, inv_backup).await;
                 crate::inventory::check_inventory_tracker(inv_user, my_steam_id, chosen).await;
             });
