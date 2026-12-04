@@ -1,0 +1,136 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use supbooster_core::data::{Account, AccountStatus, AppConfig};
+use supbooster_core::{discord, logger, paths, steam};
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static ACCOUNTS: OnceLock<Mutex<Vec<Arc<Mutex<Account>>>>> = OnceLock::new();
+
+fn accounts() -> &'static Mutex<Vec<Arc<Mutex<Account>>>> {
+    ACCOUNTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn init_logger() {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_tag("SupBoost")
+            .with_max_level(log::LevelFilter::Info),
+    );
+}
+
+pub fn start(files_dir: String) {
+    init_logger();
+    paths::init(PathBuf::from(&files_dir));
+
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        log::info!("native worker already running");
+        return;
+    }
+
+    logger::log_info(&format!(
+        "SupBoost Android worker starting (files_dir={files_dir})"
+    ));
+
+    let config = AppConfig::load();
+
+    // Credentials pushed for the first run are plaintext. Re-encrypt them with
+    // the app-local key, then remove the pre-encryption `.bak` copy that
+    // `AppConfig::save` creates.
+    config.save();
+    let _ = std::fs::remove_file(AppConfig::config_path().with_extension("bak"));
+
+    discord::init_discord_notifier(
+        config.settings.discord_webhook_url.clone(),
+        config.settings.discord_notify_cards,
+        config.settings.discord_notify_errors,
+        config.settings.discord_notify_status,
+    );
+
+    let runtime_accounts: Vec<Arc<Mutex<Account>>> = config
+        .accounts
+        .iter()
+        .cloned()
+        .map(|account| Arc::new(Mutex::new(account)))
+        .collect();
+    let account_count = runtime_accounts.len();
+    *accounts().lock().unwrap() = runtime_accounts.clone();
+
+    if account_count == 0 {
+        logger::log_warn(
+            "No accounts configured. Push config/booster_config.json into the app files directory.",
+        );
+        return;
+    }
+
+    logger::log_info(&format!(
+        "Starting {account_count} account worker(s) from the Android config"
+    ));
+    for account in &runtime_accounts {
+        steam::start_boost(account.clone());
+    }
+}
+
+pub fn stop() {
+    if !RUNNING.swap(false, Ordering::SeqCst) {
+        log::info!("native worker already stopped");
+        return;
+    }
+
+    let runtime_accounts = accounts().lock().unwrap().clone();
+    for account in runtime_accounts {
+        let id = account.lock().unwrap().id;
+        steam::stop_boost(id, account);
+    }
+    logger::log_info("SupBoost Android worker stopped");
+}
+
+pub fn status() -> String {
+    if !RUNNING.load(Ordering::SeqCst) {
+        return "durduruldu".to_string();
+    }
+
+    let runtime_accounts = accounts().lock().unwrap();
+    if runtime_accounts.is_empty() {
+        return "hesap yok · yapılandırma bekleniyor".to_string();
+    }
+
+    let total = runtime_accounts.len();
+    let mut boosting = 0usize;
+    let mut connecting = 0usize;
+    let mut guard = 0usize;
+    let mut reconnecting = 0usize;
+    let mut paused = 0usize;
+    let mut errors = 0usize;
+
+    for account in runtime_accounts.iter() {
+        match account.lock().unwrap().status {
+            AccountStatus::Boosting => boosting += 1,
+            AccountStatus::Connecting => connecting += 1,
+            AccountStatus::AwaitingSteamGuard { .. } => guard += 1,
+            AccountStatus::Reconnecting { .. } => reconnecting += 1,
+            AccountStatus::PausedForGame { .. } => paused += 1,
+            AccountStatus::Error(_) => errors += 1,
+            AccountStatus::Idle => {}
+        }
+    }
+
+    let mut parts = vec![format!("{boosting}/{total} boosting")];
+    if connecting > 0 {
+        parts.push(format!("{connecting} bağlanıyor"));
+    }
+    if guard > 0 {
+        parts.push(format!("{guard} Steam Guard"));
+    }
+    if reconnecting > 0 {
+        parts.push(format!("{reconnecting} yeniden bağlanıyor"));
+    }
+    if paused > 0 {
+        parts.push(format!("{paused} oyunda"));
+    }
+    if errors > 0 {
+        parts.push(format!("{errors} hata"));
+    }
+    parts.join(" · ")
+}

@@ -1,6 +1,11 @@
+#![allow(non_snake_case)]
+
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+
+#[cfg(target_os = "android")]
+mod service;
 
 pub struct PocApp {
     text: String,
@@ -43,12 +48,15 @@ impl PocApp {
 
 impl eframe::App for PocApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep the service status fresh while the app is in the foreground.
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         egui::CentralPanel::default().show(ctx, |ui| {
             // Leave room for the Android status bar; winit does not expose
             // safe-area insets yet.
             ui.add_space(32.0);
-            ui.heading("SupBoost Android POC");
+            ui.heading("SupBoost");
             ui.label("Samsung SM-A245F · Android 14 · arm64-v8a");
+            ui.label(format!("Arka plan servisi: {}", service_status()));
             ui.separator();
 
             ui.label("Yumuşak klavye testi:");
@@ -83,12 +91,21 @@ impl eframe::App for PocApp {
     }
 }
 
+fn service_status() -> String {
+    #[cfg(target_os = "android")]
+    {
+        service::status()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "masaüstü önizleme".to_string()
+    }
+}
+
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
-    );
+    service::init_logger();
     log::info!("SupBoost Android POC starting");
 
     let mut options = eframe::NativeOptions::default();
@@ -103,4 +120,38 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         Box::new(|cc| Ok(Box::new(PocApp::new(cc)))),
     )
     .unwrap();
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeStart(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    files_dir: jni::objects::JString,
+) {
+    let dir = env
+        .get_string(&files_dir)
+        .map(|value| value.into())
+        .unwrap_or_default();
+    service::start(dir);
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeStop(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    service::stop();
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeStatus(
+    env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) -> jni::sys::jstring {
+    env.new_string(service::status())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }

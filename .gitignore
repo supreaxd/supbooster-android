@@ -1,2 +1,9 @@
-/target
+﻿/target
 **/*.rs.bk
+/.gradle
+/local.properties
+/app/src/main/jniLibs/
+/app/build/
+/build/
+*.iml
+.idea/
