@@ -7,6 +7,7 @@ use supbooster_core::{discord, logger, paths, steam, telegram};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACCOUNTS: OnceLock<Mutex<Vec<Arc<Mutex<Account>>>>> = OnceLock::new();
+static CONFIG_MESSAGE: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn accounts() -> &'static Mutex<Vec<Arc<Mutex<Account>>>> {
     ACCOUNTS.get_or_init(|| Mutex::new(Vec::new()))
@@ -39,6 +40,16 @@ pub fn start(files_dir: String) {
     // the app-local key, then remove the pre-encryption `.bak` copy that
     // `AppConfig::save` creates.
     config.save();
+    // The config holds encrypted credentials; keep it private even though the
+    // whole directory is already inside the app sandbox.
+    #[cfg(target_os = "android")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            AppConfig::config_path(),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
     let _ = std::fs::remove_file(AppConfig::config_path().with_extension("bak"));
 
     discord::init_discord_notifier(
@@ -91,6 +102,32 @@ pub fn stop() {
         steam::stop_boost(id, account);
     }
     logger::log_info("SupBoost Android worker stopped");
+}
+
+/// Reloads the worker after a config import.
+pub fn reload(files_dir: String) {
+    logger::log_info("Reloading SupBoost configuration after import");
+    std::thread::spawn(move || {
+        stop();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        start(files_dir);
+    });
+}
+
+/// Sets the message shown by the dashboard after a config import.
+pub fn set_config_message(message: String) {
+    let cell = CONFIG_MESSAGE.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut cell) = cell.lock() {
+        *cell = message;
+    }
+}
+
+pub fn config_message() -> String {
+    CONFIG_MESSAGE
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .map(|cell| cell.clone())
+        .unwrap_or_default()
 }
 
 pub fn status() -> String {

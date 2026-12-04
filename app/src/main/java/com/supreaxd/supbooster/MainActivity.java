@@ -11,9 +11,19 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
 public class MainActivity extends NativeActivity {
     private static final String TAG = "SupBoostMain";
     private static final int NOTIFICATION_PERMISSION_REQUEST = 1001;
+    private static final int REQUEST_IMPORT_CONFIG = 2002;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -71,6 +81,74 @@ public class MainActivity extends NativeActivity {
             context.stopService(new Intent(context, BoosterService.class));
         } catch (Exception e) {
             Log.e(TAG, "Unable to stop BoosterService", e);
+        }
+    }
+
+    /** Called from the Rust dashboard through JNI. Opens the SAF picker. */
+    public static void importConfig(Context context) {
+        if (!(context instanceof android.app.Activity)) {
+            Log.e(TAG, "importConfig requires an Activity context");
+            return;
+        }
+
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/json", "text/plain", "application/octet-stream"});
+        try {
+            ((android.app.Activity) context)
+                    .startActivityForResult(intent, REQUEST_IMPORT_CONFIG);
+        } catch (Exception e) {
+            Log.e(TAG, "Unable to open the config picker", e);
+            BoosterService.nativeImportResult(
+                    false, "Dosya seçici açılamadı: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_IMPORT_CONFIG) {
+            return;
+        }
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            BoosterService.nativeImportResult(false, "Dosya seçilmedi.");
+            return;
+        }
+
+        Uri uri = data.getData();
+        try (InputStream input = getContentResolver().openInputStream(uri)) {
+            if (input == null) {
+                throw new IOException("Dosya açılamadı");
+            }
+
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = input.read(chunk)) != -1) {
+                buffer.write(chunk, 0, read);
+            }
+            String text = buffer.toString("UTF-8");
+
+            // Reject malformed files before touching the live config.
+            new JSONObject(text);
+
+            File configDir = new File(getFilesDir(), "config");
+            if (!configDir.exists() && !configDir.mkdirs()) {
+                throw new IOException("Yapılandırma klasörü oluşturulamadı");
+            }
+            File configFile = new File(configDir, "booster_config.json");
+            try (FileOutputStream output = new FileOutputStream(configFile)) {
+                output.write(text.getBytes(StandardCharsets.UTF_8));
+            }
+
+            BoosterService.nativeReload(getFilesDir().getAbsolutePath());
+            BoosterService.nativeImportResult(true, "Yapılandırma içe aktarıldı.");
+        } catch (Exception e) {
+            Log.e(TAG, "Config import failed", e);
+            BoosterService.nativeImportResult(
+                    false, "İçe aktarma hatası: " + e.getMessage());
         }
     }
 }

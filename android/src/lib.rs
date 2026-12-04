@@ -74,6 +74,10 @@ impl ServiceController {
     fn stop(&self) -> Result<(), String> {
         self.call("stopBooster")
     }
+
+    fn import_config(&self) -> Result<(), String> {
+        self.call("importConfig")
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -87,6 +91,10 @@ impl ServiceController {
     }
 
     fn stop(&self) -> Result<(), String> {
+        Err("Android only".to_string())
+    }
+
+    fn import_config(&self) -> Result<(), String> {
         Err("Android only".to_string())
     }
 }
@@ -160,6 +168,13 @@ impl eframe::App for PocApp {
                     .strong(),
             );
 
+            let message = config_message();
+            if !message.is_empty() {
+                ui.label(
+                    egui::RichText::new(message).color(egui::Color32::from_rgb(120, 200, 255)),
+                );
+            }
+
             ui.horizontal_wrapped(|ui| {
                 let start = ui.add_enabled(
                     self.controller.is_some(),
@@ -183,6 +198,19 @@ impl eframe::App for PocApp {
                         match controller.stop() {
                             Ok(()) => self.push_status("Servis durduruldu."),
                             Err(error) => self.push_status(format!("Durdurma hatası: {error}")),
+                        }
+                    }
+                }
+
+                let import = ui.add_enabled(
+                    self.controller.is_some(),
+                    egui::Button::new("Yapılandırma içe aktar"),
+                );
+                if import.clicked() {
+                    if let Some(controller) = &self.controller {
+                        match controller.import_config() {
+                            Ok(()) => self.push_status("Dosya seçici açıldı."),
+                            Err(error) => self.push_status(format!("İçe aktarma hatası: {error}")),
                         }
                     }
                 }
@@ -273,6 +301,17 @@ fn account_views() -> Vec<AccountRow> {
     }
 }
 
+fn config_message() -> String {
+    #[cfg(target_os = "android")]
+    {
+        service::config_message()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        String::new()
+    }
+}
+
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
@@ -326,4 +365,38 @@ pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeStatus(
     env.new_string(service::status())
         .map(|value| value.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeReload(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    files_dir: jni::objects::JString,
+) {
+    let dir = env
+        .get_string(&files_dir)
+        .map(|value| value.into())
+        .unwrap_or_default();
+    service::reload(dir);
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeImportResult(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    success: jni::sys::jboolean,
+    message: jni::objects::JString,
+) {
+    let message: String = env
+        .get_string(&message)
+        .map(|value| value.into())
+        .unwrap_or_default();
+    let prefix = if success == jni::sys::JNI_TRUE {
+        "OK"
+    } else {
+        "HATA"
+    };
+    service::set_config_message(format!("{prefix}: {message}"));
 }

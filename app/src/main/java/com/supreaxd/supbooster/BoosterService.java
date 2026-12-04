@@ -28,6 +28,8 @@ public class BoosterService extends Service {
     private static native void nativeStart(String filesDir);
     private static native void nativeStop();
     private static native String nativeStatus();
+    static native void nativeReload(String filesDir);
+    static native void nativeImportResult(boolean success, String message);
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;

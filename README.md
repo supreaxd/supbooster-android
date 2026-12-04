@@ -90,8 +90,8 @@ drive the foreground service through JNI; the diagnostic probes are under
 - The notification bridge writes to the app log; card/drop alerts are not
   shown as separate Android notifications yet.
 - Credentials are encrypted with an app-local key, not the Android Keystore
-  yet. Config import/export still uses `adb`/`run-as`; SAF import/export and
-  a signed release APK with CI are next.
+  yet. SAF import is available; SAF export/backup and a signed release APK
+  with CI are next.
 
 ## Build (production APK)
 
@@ -120,8 +120,16 @@ adb logcat -s SupBoost:V
 ```
 
 The first service start re-encrypts plaintext credentials with the Android
-key and removes the temporary `.bak` copy. Never commit a generated config:
-it contains account credentials.
+key, removes the temporary `.bak` copy and sets the config file to `0600`.
+Never commit a generated config: it contains account credentials.
+
+### In-app import
+
+Copy `android_booster_config.json` to the phone's Downloads folder, open the
+app and tap `Yapılandırma içe aktar`, then pick the file. The app validates
+the JSON, writes it to `files/config/booster_config.json`, reloads the worker
+and re-encrypts plaintext credentials with the local key. The file must be an
+Android-format config; a Windows DPAPI config has to be decrypted first.
 
 ## Verified proof of concept
 
