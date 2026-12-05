@@ -1,13 +1,39 @@
 # SupBoost Android
 
 Android port of SupBoost. The shared Rust core lives in `core/`, the Android
-shell in `android/`, and the Gradle application in `app/`.
+shell (JNI service + egui UI) in `android/`, and the Gradle application in
+`app/`.
 
-## Current status
+The app is a sideloaded release APK (`com.supreaxd.supbooster`) for
+`arm64-v8a` / Android 8.0+ (tested on Android 14). The real Steam worker runs
+inside a foreground service, so boosting continues with the screen off.
 
-The app is a sideloaded debug APK (`com.supreaxd.supbooster`) for
-`arm64-v8a` / Android 14. The real Steam worker from `supbooster-linux` runs
-inside a foreground service:
+## Features
+
+Eight tabs mirror the desktop app:
+
+| Tab | What it does |
+| --- | --- |
+| **Panel** | Live status, stat cards, free-game/discovery actions, earnings, multi-account boost graph, quick filter |
+| **Drops** | Per-account drop scanner, account selector, add-all-drops, Queued/Pending filters, recent drops |
+| **Items** | Inventory with search/game/sort filters, multi-select, bulk sell (undercut, quick, market, custom offset, highest buy order), smart auto-sell, lock/whitelist context menu, market listings + undercut reprice |
+| **Trade** | Consolidate and Balance sub-tabs: main account/trade URL, chunked offers, gifts, friend requests, badge/gem advisor, duplicate catcher, history, CSV export |
+| **Accounts** | QR or username/password login, Steam Guard, per-account detail (games, preset, proxy, AFK reply, shared/identity secret), ban check, delete confirmation |
+| **Logs** | Live backend + UI logs, level filters, search, CSV/TXT export, copy, clear |
+| **Bot** | Telegram and Discord notifications, per-event toggles, custom card templates, test message |
+| **Settings** | Dark/Light/System theme, presets, custom colors, EN/TR/RU, UI scale, inventory/pricing, proxy pool, AFK auto-reply, scheduler, auto-sell rules, automation & sync, data export, diagnostics |
+
+Also included:
+
+- Adaptive launcher icon (vector, monochrome layer for themed icons) and a
+  dedicated notification icon.
+- Battery-optimization exemption, partial wake lock, high-performance Wi-Fi
+  lock, `specialUse` foreground service and boot autostart.
+- Credentials are encrypted at rest with an app-local ChaCha20-Poly1305 key
+  (`files/config/secret.key`).
+- SAF import/export for config, logs and CSV reports.
+
+## Architecture
 
 - `core/src/steam.rs` logs in with the stored refresh token
   (`Connection::access`), sends the games-played packet and keeps presence
@@ -17,121 +43,73 @@ inside a foreground service:
   the default reqwest client must not be used.
 - Steam Guard machine tokens are stored in the app data directory instead of
   `FileGuardDataStore::user_cache()` (which panics on Android).
-- The config is loaded from the app-private `filesDir`:
-  `files/config/booster_config.json`. Credentials are re-encrypted on first
-  start with a local ChaCha20-Poly1305 key (`files/config/secret.key`, `0600`).
-- Logs are written to `files/data/logs/steambooster.log` and mirrored to
-  logcat with the `SupBoost` tag.
-- `BoosterService` holds a partial wake lock and a high-performance Wi-Fi
-  lock, requests battery-optimization exemption and is restarted after boot
-  by `BootReceiver`.
-- The notification shows live status such as `3/3 boosting` and has a
-  `Durdur` action.
+- Config: `files/config/booster_config.json`; credentials are re-encrypted on
+  first start with the local key.
+- Logs: `files/data/logs/steambooster.log`, mirrored to logcat with the
+  `SupBoost` tag.
+- `BoosterService` holds the wake/Wi-Fi locks, keeps the notification at
+  `N/N boosting` and is restarted after boot by `BootReceiver`.
+- The UI is egui/eframe inside a NativeActivity; touch input, soft keyboard
+  and wrapped layouts are handled by the Android shell.
 
-Ported Linux modules now include `data`, `i18n`, `crypto`, `paths`, `logger`,
-`debug_log`, `http_client`, `steam`, `inventory`, `trade_rules`,
-`free_games`, `discord`, `qr_auth`, `account_health`, `notifications` and
-`telegram`. Inventory tracking, card-drop detection and the sequential
-market-price fetch (with 429 backoff) are active; `inventory_tracking` is
-enabled in the imported config.
-
-### Verified on the physical SM-A245F
+## Verified on the physical SM-A245F
 
 - Three real accounts connect through Steam CM over WebSocket/443 and send
   games-played packets (136, 47 and 28 games).
-- Steam Community presence reports `in-game` / `In non-Steam game` for the
-  boosted accounts.
-- Inventory tracking returned real counts on the first delayed check:
-  `soulfly9997` 56 items (18 cards, 32 CS2, 6 TF2), `supreaxdrly` 23 items
-  (4 cards, 15 CS2, 4 TF2), `supreaxdrly1` 3 items (0 cards, 1 CS2, 2 TF2).
+- Steam Community presence reports `in-game` / `In non-Steam game`.
+- Inventory tracking returned real counts: `soulfly9997` 56 items (18 cards,
+  32 CS2, 6 TF2), `supreaxdrly` 23 items (4 cards, 15 CS2, 4 TF2),
+  `supreaxdrly1` 3 items (0 cards, 1 CS2, 2 TF2).
 - The notification reports `3/3 boosting`; the service is foreground with the
   `specialUse` type and the wake/Wi-Fi locks are held.
-- Screen-off/Doze survived 12 minutes and then a 6-minute regression run on
-  the final build: `mWakefulness=Dozing`, `mState=INACTIVE`, the process
-  stayed alive, the notification stayed at `3/3 boosting` and no
-  reconnect/error lines appeared.
+- Screen-off/Doze survived a 12-minute run and a 6-minute regression run:
+  `mWakefulness=Dozing`, the process stayed alive, the notification stayed at
+  `3/3 boosting` and no reconnect/error lines appeared.
 - Boot autostart was verified: after a reboot `BoosterService` started and
   ticks continued.
+- Release build is signed and non-debuggable; updates install with
+  `adb install -r` without losing app data.
 
 ### Inventory timing
 
 The first inventory check runs 60-89 seconds after login
 (`60 + steam_id % 30`) instead of immediately. Steam returns empty inventory
 payloads when several accounts hit the endpoint at the same moment right
-after login, so the delay and stagger make the first check report real
-counts.
+after login, so the delay and stagger make the first check report real counts.
 
 A context that suddenly reports zero items while `total_inventory_count` is
-non-zero (a rate-limited partial payload) is retried once before the result
-is cached. Counts use the larger of `assets.len()` and
-`total_inventory_count`, so a partial page cannot shrink a total. A single
-empty cycle keeps the previous count; only a second consecutive empty answer
-is accepted as a real empty inventory. Counts are persisted to
-`files/data/inventory_counts.json` and loaded on startup, so the dashboard
-shows the last known totals immediately after a restart and the retry guard
-always has a baseline.
+non-zero (a rate-limited partial payload) is retried once before the result is
+cached. Counts use the larger of `assets.len()` and `total_inventory_count`.
+A single empty cycle keeps the previous count; only a second consecutive empty
+answer is accepted as a real empty inventory. Counts are persisted to
+`files/data/inventory_counts.json`.
 
-## Dashboard
+## Build
 
-The NativeActivity UI is a compressed version of the desktop app. A fixed top
-bar shows the live status plus Start/Stop/Restart/Import, and a bottom bar
-switches between five tabs: Panel, Drops, Items, Trade and Settings. Every row
-uses wrapped layout, cards collapse by tapping their header, and long section
-titles flow onto a second line instead of clipping. The Panel shows the status
-card, wrapped summary chips and per-account cards; Drops and Items show the
-cached scanner/inventory data; Trade exposes the inventory tracking and
-auto-send settings (auto-send stays disabled, see below).
-
-Settings keeps the desktop theme editor: Dark/Light/System/HyperGlass,
-Nord/Dracula/Solarized/Default presets, custom surface/text/accent colors,
-EN/TR/RU language, compact mode and a 75-160% UI scale. Light mode darkens the
-accent and status colors so labels stay readable on white cards. Changes are
-debounced and persisted through the service. Status and action-log text follow
-the selected language.
-
-## Known limitations
-
-- Auto-send/trade offers are disabled in the Android config
-  (`auto_send_all_items_to_main=false`). Creating a trade offer needs a
-  logged-in Steam web session and, for mobile confirmation, an
-  `identity_secret`. The imported refresh tokens do not provide that session,
-  so the attempt failed with "Steam web session is not logged in". Re-enable
-  it after QR login / identity-secret import and confirmation support.
-- The Telegram module is compiled and wired into the service, but
-  `telegram_enabled=false` in the config. When enabling it, only one process
-  may poll a bot token at a time (do not run the Windows/Linux app with the
-  same token simultaneously).
-- QR login, per-account editing and trade management screens are not built
-  yet. The five tabs cover status, drops, inventory, trade settings and the
-  theme/settings editor.
-- The notification bridge writes to the app log; card/drop alerts are not
-  shown as separate Android notifications yet.
-- Credentials are encrypted with an app-local key, not the Android Keystore
-  yet. SAF import is available; SAF export/backup and CI are next. Release
-  signing is wired through an optional `keystore.properties`, but no keystore
-  has been generated yet, so `assembleRelease` currently falls back to debug
-  signing.
-
-## Build (production APK)
+Requirements: Rust with the `aarch64-linux-android` target, `cargo-ndk`,
+Android SDK 34, NDK 27.2 and JDK 17.
 
 ```powershell
 $env:ANDROID_HOME = 'C:\Android\Sdk'
 $env:ANDROID_NDK_HOME = 'C:\Android\Sdk\ndk\27.2.12479018'
 $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.21.102-hotspot'
 
-& 'C:\Users\Acar\.gradle\wrapper\dists\gradle-8.6-bin\afr5mpiioh2wthjmwnkmdsd5w\gradle-8.6\bin\gradle.bat' `
-  :app:assembleDebug --no-daemon
+# Debug
+gradle :app:assembleDebug --no-daemon
+# Release (signed when keystore.properties exists)
+gradle :app:assembleRelease --no-daemon
 ```
 
-The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
-Version is `1.5.2` (`versionCode` 10502). It adds the account detail page,
-Steam library/store search, the full inventory view and editable presence tags
-on top of the desktop 1.5.1 parity release.
+The Gradle tasks call `cargo ndk -t arm64-v8a -o app/src/main/jniLibs build
+-p supbooster-android` automatically.
 
-### Release build and signing
+- Debug APK: `app/build/outputs/apk/debug/app-debug.apk`
+- Release APK: `app/build/outputs/apk/release/app-release.apk`
 
-Generate a keystore once (keep it outside the repository) and create a
-gitignored `keystore.properties` in the project root:
+### Release signing
+
+Create a keystore outside the repository and a gitignored
+`keystore.properties` in the project root:
 
 ```properties
 storeFile=release/supbooster-release.jks
@@ -140,52 +118,39 @@ keyAlias=supbooster
 keyPassword=...
 ```
 
-Then run `:app:assembleRelease`. The output is
-`app/build/outputs/apk/release/app-release.apk`. Verify it with
-`apksigner verify --print-certs`. Switching from the debug-signed install to
-the release key requires one uninstall (`adb uninstall
-com.supreaxd.supbooster`), which also deletes the app-private config, so
-export it first.
+Verify with `apksigner verify --print-certs`. Switching from a debug-signed
+install to the release key requires one uninstall (and deletes app data, so
+export the config first).
 
 ### Install and provision a config
 
 ```powershell
-adb install -r app\build\outputs\apk\debug\app-debug.apk
-adb push android_booster_config.json /data/local/tmp/
-adb shell run-as com.supreaxd.supbooster mkdir -p files/config
-adb shell run-as com.supreaxd.supbooster cp /data/local/tmp/android_booster_config.json files/config/booster_config.json
-adb shell rm -f /data/local/tmp/android_booster_config.json
-adb shell am force-stop com.supreaxd.supbooster
-adb shell am start -n com.supreaxd.supbooster/.MainActivity
+adb install -r app\build\outputs\apk\release\app-release.apk
 adb logcat -s SupBoost:V
 ```
 
-The first service start re-encrypts plaintext credentials with the Android
-key, removes the temporary `.bak` copy and sets the config file to `0600`.
-Never commit a generated config: it contains account credentials.
+The app can import a config from the phone storage: open **Settings → Data
+export → Import config** and pick an Android-format JSON. The app validates
+it, writes `files/config/booster_config.json`, reloads the worker and
+re-encrypts plaintext credentials. Never commit a generated config: it
+contains account credentials.
 
-### In-app import
+## Known limitations
 
-Copy `android_booster_config.json` to the phone's Downloads folder, open the
-app and tap `Yapılandırma içe aktar`, then pick the file. The app validates
-the JSON, writes it to `files/config/booster_config.json`, reloads the worker
-and re-encrypts plaintext credentials with the local key. The file must be an
-Android-format config; a Windows DPAPI config has to be decrypted first.
+- Market actions (list/cancel/bulk sell) and trade offers need a logged-in
+  Steam web session and, for mobile confirmation, an `identity_secret`. QR
+  login provides the session; without `identity_secret` the UI warns that
+  mobile confirmation is required.
+- The Telegram module is compiled and wired into the service but idle until
+  `telegram_enabled` is set. Only one process may poll a bot token at a time.
+- Credentials use an app-local key, not the Android Keystore yet.
+- macOS port is not started (requires Mac hardware).
 
-## Verified proof of concept
+## Proof of concept
 
 The initial eframe/egui proof of concept is still useful for diagnostics. On
-the physical SM-A245F it verified:
-
-- NativeActivity rendering, touch input and the Android soft keyboard.
-- HTTPS through reqwest + rustls with bundled webpki roots
-  (`200 OK` from `api.steampowered.com`).
-- `steam-vent` server discovery and an anonymous Steam CM WebSocket session
-  (100 servers, first `cmp2-vie1.steamserver.net:443`, `cell=124`).
-- Direct TCP to Steam CM port 27017 is blocked on the test network; the app
-  uses WebSocket/443, the same transport as Steam itself.
-
-The POC APK can still be built with `cargo apk build -p supbooster-android`
-and lands in `target/debug/apk/supbooster-poc.apk`. It is a single activity
-and cannot carry the foreground service or boot receiver; use the Gradle app
-for the real build.
+the physical SM-A245F it verified NativeActivity rendering, touch input and
+the soft keyboard, HTTPS through reqwest + rustls with bundled webpki roots,
+and an anonymous Steam CM WebSocket session. Direct TCP to port 27017 is
+blocked on the test network; the app uses WebSocket/443, the same transport as
+Steam itself.
