@@ -1100,36 +1100,38 @@ impl App {
 
         if save_requested {
             if let Some(draft) = self.detail_draft.as_ref() {
-                match crate::save_account_presence(
-                    draft.id,
-                    draft.custom_title.trim().to_string(),
-                    draft.persona_state,
-                    draft.games.clone(),
-                ) {
-                    Ok(()) => {
-                        if let Some(draft) = self.detail_draft.as_mut() {
-                            draft.dirty = false;
+                if draft.dirty {
+                    match crate::save_account_presence(
+                        draft.id,
+                        draft.custom_title.trim().to_string(),
+                        draft.persona_state,
+                        draft.games.clone(),
+                    ) {
+                        Ok(()) => {
+                            if let Some(draft) = self.detail_draft.as_mut() {
+                                draft.dirty = false;
+                            }
+                            push_log(
+                                &self.log,
+                                strings.pick(
+                                    "Account settings saved.",
+                                    "Hesap ayarları kaydedildi.",
+                                    "Настройки аккаунта сохранены.",
+                                ),
+                            );
                         }
-                        push_log(
+                        Err(error) => push_log(
                             &self.log,
-                            strings.pick(
-                                "Account settings saved.",
-                                "Hesap ayarları kaydedildi.",
-                                "Настройки аккаунта сохранены.",
+                            format!(
+                                "{}{error}",
+                                strings.pick(
+                                    "Save error: ",
+                                    "Kaydetme hatası: ",
+                                    "Ошибка сохранения: "
+                                )
                             ),
-                        );
-                    }
-                    Err(error) => push_log(
-                        &self.log,
-                        format!(
-                            "{}{error}",
-                            strings.pick(
-                                "Save error: ",
-                                "Kaydetme hatası: ",
-                                "Ошибка сохранения: "
-                            )
                         ),
-                    ),
+                    }
                 }
             }
         }
