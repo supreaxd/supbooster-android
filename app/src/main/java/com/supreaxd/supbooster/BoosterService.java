@@ -138,7 +138,7 @@ public class BoosterService extends Service {
         return builder
                 .setContentTitle("SupBoost çalışıyor")
                 .setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentIntent(openPending)
                 .setOngoing(true)
                 .addAction(stopAction)
