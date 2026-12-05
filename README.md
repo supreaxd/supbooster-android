@@ -62,9 +62,15 @@ Also included:
   `supreaxdrly1` 3 items (0 cards, 1 CS2, 2 TF2).
 - The notification reports `3/3 boosting`; the service is foreground with the
   `specialUse` type and the wake/Wi-Fi locks are held.
-- Screen-off/Doze survived a 12-minute run and a 6-minute regression run:
-  `mWakefulness=Dozing`, the process stayed alive, the notification stayed at
-  `3/3 boosting` and no reconnect/error lines appeared.
+- 40-minute screen-off deep-Doze test (`dumpsys deviceidle force-idle`,
+  simulated unplug): the same PID survived, `deep=IDLE` at the 10-minute and
+  40-minute checkpoints, and the service stayed foreground with its
+  notification. The one-minute tick advanced boosted hours by +0.5 h
+  (92.4 h -> 92.9 h) while the screen was off. A dropped Steam CM connection
+  reconnected automatically, and playing Deadlock on one account correctly
+  auto-paused that account (`2/3 boosting`).
+- Earlier 12-minute and 6-minute screen-off runs also passed with no error
+  lines.
 - Boot autostart was verified: after a reboot `BoosterService` started and
   ticks continued.
 - Release build is signed and non-debuggable; updates install with
