@@ -20,6 +20,9 @@ use supbooster_core::data::{
 };
 use supbooster_core::i18n::{get_strings, Language, Strings};
 use supbooster_core::qr_auth::{QrAuthManager, QrAuthStatus};
+use supbooster_core::trade_rules::{
+    collect_duplicates_across_accounts, is_item_allowed_for_trade, summarize_badge_sets_and_gems,
+};
 
 use crate::ServiceController;
 
@@ -34,7 +37,25 @@ enum Tab {
     Drops,
     Inventory,
     Trade,
+    Accounts,
+    Logs,
+    Bot,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TradeSubTab {
+    Consolidate,
+    Balance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    Info,
+    Success,
+    Warn,
+    Error,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +71,13 @@ enum InventoryFilter {
     All,
     Cards,
     Marketable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropsFilter {
+    All,
+    Queued,
+    Pending,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +99,9 @@ struct AccountDraft {
     preset_enabled: bool,
     preset_start: u8,
     preset_end: u8,
+    shared_secret: String,
+    identity_secret: String,
+    afk_reply: String,
     dirty: bool,
 }
 
@@ -79,6 +110,8 @@ enum Action {
     Start,
     Stop,
     Restart,
+    StartAll,
+    StopAll,
     Import,
     RefreshInventory,
     ScanDrops,
@@ -88,6 +121,9 @@ enum Action {
     ClearLog,
     Export,
     TelegramTest,
+    ClaimFreeGames,
+    ExportCardDropsCsv,
+    ExportAccountsCsv,
 }
 
 type ThemeSignature = (ThemeMode, [u8; 3], [u8; 3], [u8; 3], bool);
@@ -105,6 +141,8 @@ pub struct App {
     detail_draft: Option<AccountDraft>,
     detail_search: String,
     inventory_account: Option<u64>,
+    drops_account: Option<u64>,
+    drops_filter: DropsFilter,
     inventory_search: String,
     inventory_game: Option<String>,
     inventory_filter: InventoryFilter,
@@ -129,6 +167,19 @@ pub struct App {
     inventory_history: Option<String>,
     sell_confirm: bool,
     listing_cancel_confirm: Option<String>,
+    trade_subtab: TradeSubTab,
+    trade_target: Option<u64>,
+    trade_sources: BTreeSet<u64>,
+    trade_cards_only: bool,
+    trade_url_text: String,
+    log_filter: LogFilter,
+    log_search: String,
+    dashboard_game_filter: String,
+    inventory_selected: BTreeSet<String>,
+    inventory_sell_strategy: SellStrategy,
+    inventory_sell_offset: f64,
+    inventory_sell_confirm: bool,
+    delete_confirm_account: Option<u64>,
 }
 
 impl App {
@@ -154,6 +205,9 @@ impl App {
             String::new()
         };
         let proxy_pool_text = settings.proxy_pool.join("\n");
+        let trade_url_text = settings.auto_send_main_trade_url.clone();
+        let initial_sell_strategy = settings.sell_strategy;
+        let initial_sell_offset = settings.sell_custom_offset;
 
         Self {
             controller,
@@ -168,6 +222,8 @@ impl App {
             detail_draft: None,
             detail_search: String::new(),
             inventory_account: None,
+            drops_account: None,
+            drops_filter: DropsFilter::All,
             inventory_search: String::new(),
             inventory_game: None,
             inventory_filter: InventoryFilter::All,
@@ -192,6 +248,19 @@ impl App {
             inventory_history: None,
             sell_confirm: false,
             listing_cancel_confirm: None,
+            trade_subtab: TradeSubTab::Consolidate,
+            trade_target: None,
+            trade_sources: BTreeSet::new(),
+            trade_cards_only: false,
+            trade_url_text,
+            log_filter: LogFilter::All,
+            log_search: String::new(),
+            dashboard_game_filter: String::new(),
+            inventory_selected: BTreeSet::new(),
+            inventory_sell_strategy: initial_sell_strategy,
+            inventory_sell_offset: initial_sell_offset,
+            inventory_sell_confirm: false,
+            delete_confirm_account: None,
         }
     }
 
@@ -214,6 +283,9 @@ impl App {
             preset_enabled: detail.preset_enabled,
             preset_start: detail.preset_start_hour,
             preset_end: detail.preset_end_hour,
+            shared_secret: detail.shared_secret,
+            identity_secret: detail.identity_secret,
+            afk_reply: detail.afk_reply_custom,
             dirty: false,
         });
         self.detail_search.clear();
@@ -289,6 +361,46 @@ impl App {
                         "Restarting service...",
                         "Servis yeniden başlatılıyor...",
                         "Перезапуск сервиса...",
+                    ),
+                );
+            }
+            Action::StartAll => {
+                let ids: Vec<u64> = crate::account_views().iter().map(|account| account.id).collect();
+                let mut started = 0usize;
+                for id in ids {
+                    if crate::start_account(id).is_ok() {
+                        started += 1;
+                    }
+                }
+                push_log(
+                    &self.log,
+                    format!(
+                        "{} {started}",
+                        strings.pick(
+                            "Started accounts:",
+                            "Başlatılan hesaplar:",
+                            "Запущено аккаунтов:"
+                        )
+                    ),
+                );
+            }
+            Action::StopAll => {
+                let ids: Vec<u64> = crate::account_views().iter().map(|account| account.id).collect();
+                let mut stopped = 0usize;
+                for id in ids {
+                    if crate::stop_account(id).is_ok() {
+                        stopped += 1;
+                    }
+                }
+                push_log(
+                    &self.log,
+                    format!(
+                        "{} {stopped}",
+                        strings.pick(
+                            "Stopped accounts:",
+                            "Durdurulan hesaplar:",
+                            "Остановлено аккаунтов:"
+                        )
                     ),
                 );
             }
@@ -387,6 +499,59 @@ impl App {
                     ),
                 );
             }
+            Action::ClaimFreeGames => {
+                crate::claim_free_games();
+                push_log(
+                    &self.log,
+                    strings.pick(
+                        "Scanning free games...",
+                        "Ücretsiz oyunlar taranıyor...",
+                        "Поиск бесплатных игр...",
+                    ),
+                );
+            }
+            Action::ExportCardDropsCsv => {
+                let content = crate::card_drops_csv();
+                let result = self
+                    .controller
+                    .as_ref()
+                    .ok_or_else(|| "Controller unavailable".to_string())
+                    .and_then(|controller| {
+                        controller.export_text("supboost-card-drops.csv", &content)
+                    });
+                match result {
+                    Ok(()) => push_log(
+                        &self.log,
+                        strings.pick(
+                            "Card drops CSV export opened.",
+                            "Kart düşüşleri CSV dışa aktarma açıldı.",
+                            "Экспорт CSV открыт.",
+                        ),
+                    ),
+                    Err(error) => push_log(&self.log, error),
+                }
+            }
+            Action::ExportAccountsCsv => {
+                let content = crate::accounts_csv();
+                let result = self
+                    .controller
+                    .as_ref()
+                    .ok_or_else(|| "Controller unavailable".to_string())
+                    .and_then(|controller| {
+                        controller.export_text("supboost-accounts.csv", &content)
+                    });
+                match result {
+                    Ok(()) => push_log(
+                        &self.log,
+                        strings.pick(
+                            "Accounts CSV export opened.",
+                            "Hesaplar CSV dışa aktarma açıldı.",
+                            "Экспорт CSV аккаунтов открыт.",
+                        ),
+                    ),
+                    Err(error) => push_log(&self.log, error),
+                }
+            }
         }
     }
 
@@ -468,11 +633,20 @@ impl App {
             }
             if icons::button(
                 ui,
+                Icon::Plus,
+                strings.pick("Add game / account", "Oyun / hesap ekle", "Игра / аккаунт"),
+                accent,
+            ) {
+                self.tab = Tab::Accounts;
+                self.selected_account = None;
+            }
+            if icons::button(
+                ui,
                 Icon::Store,
                 strings.pick("Game search", "Oyun ara", "Поиск игр"),
                 accent,
             ) {
-                self.tab = Tab::Dashboard;
+                self.tab = Tab::Accounts;
                 self.selected_account = None;
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(egui::Id::new(("supboost.section", "game_search")), true)
@@ -506,6 +680,21 @@ impl App {
                 strings.pick("Trade", "Ticaret", "Трейд"),
             ),
             (
+                Tab::Accounts,
+                Icon::Users,
+                strings.pick("Accounts", "Hesaplar", "Аккаунты"),
+            ),
+            (
+                Tab::Logs,
+                Icon::Wrench,
+                strings.pick("Logs", "Loglar", "Логи"),
+            ),
+            (
+                Tab::Bot,
+                Icon::Send,
+                strings.pick("Bot", "Bot", "Бот"),
+            ),
+            (
                 Tab::Settings,
                 Icon::Settings,
                 strings.pick("Settings", "Ayarlar", "Настройки"),
@@ -513,27 +702,30 @@ impl App {
         ];
 
         ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         let spacing = ui.spacing().item_spacing.x;
-        // Never force a minimum width: five 48pt buttons would overflow the
-        // panel at high UI scales and push the last tab off-screen.
-        let width = ((ui.available_width() - spacing * 4.0) / 5.0).max(1.0);
-        ui.horizontal(|ui| {
-            for (tab, icon_kind, label) in entries {
-                let response = icons::nav_button(
-                    ui,
-                    width,
-                    46.0,
-                    icon_kind,
-                    label,
-                    self.tab == tab,
-                    accent,
-                    idle,
-                );
-                if response.clicked() {
-                    self.tab = tab;
+        // Two rows of four: eight labelled tabs never overflow the panel, even
+        // at the largest UI scale.
+        let width = ((ui.available_width() - spacing * 3.0) / 4.0).max(1.0);
+        for row in entries.chunks(4) {
+            ui.horizontal(|ui| {
+                for (tab, icon_kind, label) in row {
+                    let response = icons::nav_button(
+                        ui,
+                        width,
+                        42.0,
+                        *icon_kind,
+                        label,
+                        self.tab == *tab,
+                        accent,
+                        idle,
+                    );
+                    if response.clicked() {
+                        self.tab = *tab;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         // Keep the navigation row above the Android system navigation bar.
         // The NativeActivity is fullscreen, but the system still owns the
@@ -1175,8 +1367,305 @@ impl App {
         }
 
         ui.add_space(8.0);
-        self.add_account_section(ui, strings);
-        self.game_search_section(ui, strings);
+        let active_accounts = accounts
+            .iter()
+            .filter(|account| account.status.to_lowercase().contains("boost"))
+            .count();
+        let parallel_games: usize = accounts
+            .iter()
+            .filter(|account| account.status.to_lowercase().contains("boost"))
+            .map(|account| {
+                crate::active_drops(account.steam_id)
+                    .len()
+                    .max(if account.card_count.unwrap_or(0) > 0 { 1 } else { 0 })
+            })
+            .sum();
+        let remaining_drops: u32 = accounts
+            .iter()
+            .flat_map(|account| crate::active_drops(account.steam_id))
+            .map(|drop| drop.remaining_cards)
+            .sum();
+        let inventory_total: usize = accounts
+            .iter()
+            .filter_map(|account| account.total_items)
+            .sum();
+
+        let card_width = ((ui.available_width() - 8.0) / 2.0).max(120.0);
+        egui::Grid::new("dashboard_stat_grid")
+            .num_columns(2)
+            .spacing([8.0, 8.0])
+            .show(ui, |ui| {
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Users,
+                    &active_accounts.to_string(),
+                    strings.pick("Active accounts", "Aktif hesap", "Активные"),
+                    accent,
+                );
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Play,
+                    &parallel_games.to_string(),
+                    strings.pick("Parallel games", "Paralel oyun", "Параллельные игры"),
+                    theme::success(ui),
+                );
+                ui.end_row();
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Drop,
+                    &remaining_drops.to_string(),
+                    strings.pick("Remaining drops", "Kalan drop", "Осталось дропов"),
+                    theme::warning(ui),
+                );
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Box,
+                    &inventory_total.to_string(),
+                    strings.pick("Inventory items", "Envanter eşyası", "Предметы"),
+                    accent,
+                );
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        section(
+            ui,
+            "free_games",
+            Icon::Gift,
+            strings.pick("Free games & discovery", "Ücretsiz oyunlar & keşif", "Бесплатные игры"),
+            false,
+            |ui| {
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Scans +1 and temporary 100% off games and claims them on every connected account. The Discovery Queue clears seasonal event cards.",
+                        "+1 ve geçici %100 indirimli oyunları tarar, bağlı tüm hesaplarda alır. Keşif Kuyruğu etkinlik kartlarını tamamlar.",
+                        "Сканирует бесплатные игры и получает их на всех аккаунтах.",
+                    ))
+                    .size(10.0)
+                    .color(muted(ui)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if icons::button(
+                        ui,
+                        Icon::Gift,
+                        strings.pick("Claim free games", "Ücretsiz oyun al", "Получить игры"),
+                        theme::success(ui),
+                    ) {
+                        self.run_action(Action::ClaimFreeGames, ui.ctx());
+                    }
+                    for account in &accounts {
+                        if account.steam_id == 0 {
+                            continue;
+                        }
+                        if ui
+                            .small_button(format!(
+                                "{}: {}",
+                                strings.pick("Discovery", "Keşif", "Discovery"),
+                                account.username
+                            ))
+                            .clicked()
+                        {
+                            match crate::complete_discovery(account.id) {
+                                Ok(()) => push_log(
+                                    &self.log,
+                                    format!(
+                                        "{}{}",
+                                        strings.pick(
+                                            "Discovery queue started: ",
+                                            "Keşif kuyruğu başlatıldı: ",
+                                            "Discovery запущен: "
+                                        ),
+                                        account.username
+                                    ),
+                                ),
+                                Err(error) => push_log(&self.log, error),
+                            }
+                        }
+                    }
+                });
+            },
+        );
+
+        let total_sold: u64 = accounts.iter().map(|account| account.total_items_sold).sum();
+        let gross: f64 = accounts
+            .iter()
+            .map(|account| account.total_gross_earned)
+            .sum();
+        let net: f64 = accounts
+            .iter()
+            .map(|account| account.total_net_earned)
+            .sum();
+        let history = crate::trade_history();
+        let traded_items: usize = history.iter().map(|entry| entry.item_count).sum();
+        let mut game_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for account in &accounts {
+            for item in crate::inventory_items(account.steam_id) {
+                if !item.game_name.trim().is_empty() {
+                    *game_counts.entry(item.game_name).or_insert(0) += 1;
+                }
+            }
+        }
+        let most_game = game_counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "-".to_string());
+
+        section(
+            ui,
+            "account_stats",
+            Icon::Chart,
+            strings.pick(
+                "Account statistics & earnings",
+                "Hesap istatistikleri & kazanç",
+                "Статистика и доход",
+            ),
+            false,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {:.1} {}",
+                            strings.pick("Total boost hours", "Toplam boost saati", "Всего часов"),
+                            total_hours,
+                            strings.hours_unit
+                        ))
+                        .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            strings.pick("Items sold", "Satılan eşya", "Продано"),
+                            total_sold
+                        ))
+                        .size(11.0),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: ${gross:.2}",
+                            strings.pick("Gross", "Brüt", "Валовой")
+                        ))
+                        .size(11.0)
+                        .color(theme::warning(ui)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: ${net:.2}",
+                            strings.pick("Net", "Net", "Чистый")
+                        ))
+                        .size(11.0)
+                        .color(theme::success(ui)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {most_game}",
+                            strings.pick("Most boosted game", "En çok boostlanan", "Топ игра")
+                        ))
+                        .size(11.0)
+                        .color(muted(ui)),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {} · {} {}",
+                        strings.pick("Trade history", "Takas geçmişi", "История обменов"),
+                        history.len(),
+                        traded_items,
+                        strings.pick("items", "eşya", "предм.")
+                    ))
+                    .size(10.0)
+                    .color(muted(ui)),
+                );
+            },
+        );
+
+        if !accounts.is_empty() {
+            let max_hours = accounts
+                .iter()
+                .map(|account| account.hours_boosted)
+                .fold(0.0_f64, f64::max)
+                .max(1.0);
+            section(
+                ui,
+                "boost_graph",
+                Icon::Chart,
+                strings.pick(
+                    "Multi-account boost graph",
+                    "Çoklu hesap boost grafiği",
+                    "График буста",
+                ),
+                false,
+                |ui| {
+                    for account in &accounts {
+                        let boosting = account.status.to_lowercase().contains("boost");
+                        let fraction = (account.hours_boosted / max_hours).clamp(0.0, 1.0) as f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&account.username)
+                                    .size(10.0)
+                                    .color(muted(ui)),
+                            );
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new((ui.available_width() - 90.0).max(60.0), 10.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                rect,
+                                4.0,
+                                Color32::from_rgba_unmultiplied(120, 130, 150, 40),
+                            );
+                            let mut fill = rect;
+                            fill.set_width(rect.width() * fraction);
+                            ui.painter().rect_filled(
+                                fill,
+                                4.0,
+                                if boosting {
+                                    theme::success(ui)
+                                } else {
+                                    theme::danger(ui)
+                                },
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1}h", account.hours_boosted))
+                                    .size(9.5)
+                                    .color(muted(ui)),
+                            );
+                        });
+                    }
+                },
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.dashboard_game_filter)
+                .hint_text(strings.pick(
+                    "Quick filter: account or game name...",
+                    "Hızlı filtre: hesap veya oyun adı...",
+                    "Фильтр: аккаунт или игра...",
+                ))
+                .desired_width(f32::INFINITY),
+        );
+        let account_filter = self.dashboard_game_filter.trim().to_lowercase();
+        let visible_accounts: Vec<&crate::AccountRow> = accounts
+            .iter()
+            .filter(|account| {
+                if account_filter.is_empty() {
+                    return true;
+                }
+                account.username.to_lowercase().contains(&account_filter)
+                    || crate::inventory_items(account.steam_id)
+                        .iter()
+                        .any(|item| item.game_name.to_lowercase().contains(&account_filter))
+            })
+            .collect();
 
         ui.add_space(8.0);
         section(
@@ -1186,7 +1675,7 @@ impl App {
             strings.accounts_title,
             true,
             |ui| {
-                if accounts.is_empty() {
+                if visible_accounts.is_empty() {
                     ui.label(RichText::new(strings.no_accounts).strong());
                     ui.label(
                         RichText::new(strings.no_accounts_hint)
@@ -1194,7 +1683,7 @@ impl App {
                             .color(muted(ui)),
                     );
                 } else {
-                    for account in &accounts {
+                    for account in &visible_accounts {
                         if account_card(ui, account, strings) {
                             self.open_account(account.id);
                         }
@@ -1308,6 +1797,9 @@ impl App {
                 preset_enabled: detail.preset_enabled,
                 preset_start: detail.preset_start_hour,
                 preset_end: detail.preset_end_hour,
+                shared_secret: detail.shared_secret.clone(),
+                identity_secret: detail.identity_secret.clone(),
+                afk_reply: detail.afk_reply_custom.clone(),
                 dirty: false,
             });
         }
@@ -1569,6 +2061,114 @@ impl App {
                             }
                         }
                     });
+            },
+        );
+
+        section(
+            ui,
+            "detail_credentials",
+            Icon::Shield,
+            strings.pick(
+                "Steam Guard & secrets",
+                "Steam Guard & gizli anahtarlar",
+                "Steam Guard и секреты",
+            ),
+            false,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if detail.refresh_token_present {
+                        pill(
+                            ui,
+                            strings.pick("QR session", "QR oturumu", "QR сессия"),
+                            theme::success(ui),
+                        );
+                    } else {
+                        pill(
+                            ui,
+                            strings.pick(
+                                "No QR session",
+                                "QR oturumu yok",
+                                "Нет QR сессии",
+                            ),
+                            muted(ui),
+                        );
+                    }
+                    if detail.identity_secret_present {
+                        pill(
+                            ui,
+                            strings.pick(
+                                "Market confirm ready",
+                                "Pazar onayı hazır",
+                                "Подтверждение готово",
+                            ),
+                            accent,
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Shared secret (auto 2FA)",
+                        "Shared secret (otomatik 2FA)",
+                        "Shared secret (2FA)",
+                    ))
+                    .size(10.5)
+                    .color(muted(ui)),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft.shared_secret)
+                            .password(true)
+                            .hint_text("shared_secret")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    draft.dirty = true;
+                }
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Identity secret (market confirmation)",
+                        "Identity secret (pazar onayı)",
+                        "Identity secret (подтверждение)",
+                    ))
+                    .size(10.5)
+                    .color(muted(ui)),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft.identity_secret)
+                            .password(true)
+                            .hint_text("identity_secret")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    draft.dirty = true;
+                }
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Custom AFK reply",
+                        "Özel AFK yanıtı",
+                        "Свой AFK-ответ",
+                    ))
+                    .size(10.5)
+                    .color(muted(ui)),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut draft.afk_reply)
+                            .hint_text(strings.pick(
+                                "I am AFK, I will reply later.",
+                                "Şu an AFK'yım, sonra yanıtlarım.",
+                                "Я AFK, отвечу позже.",
+                            ))
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    draft.dirty = true;
+                }
             },
         );
 
@@ -2113,7 +2713,21 @@ impl App {
                         draft.preset_start,
                         draft.preset_end,
                     );
-                    match presence.and(extras) {
+                    let creds = crate::save_account_credentials(
+                        draft.id,
+                        if draft.shared_secret.trim().is_empty() {
+                            None
+                        } else {
+                            Some(draft.shared_secret.clone())
+                        },
+                        if draft.identity_secret.trim().is_empty() {
+                            None
+                        } else {
+                            Some(draft.identity_secret.clone())
+                        },
+                        draft.afk_reply.clone(),
+                    );
+                    match presence.and(extras).and(creds) {
                         Ok(()) => {
                             if let Some(draft) = self.detail_draft.as_mut() {
                                 draft.dirty = false;
@@ -2156,6 +2770,60 @@ impl App {
                 .strong(),
         );
         ui.add_space(4.0);
+
+        if accounts.is_empty() {
+            section(
+                ui,
+                "drops",
+                Icon::Drop,
+                strings.active_drops_title,
+                true,
+                |ui| {
+                    ui.label(RichText::new(strings.no_accounts).strong());
+                    ui.label(
+                        RichText::new(strings.no_accounts_hint)
+                            .size(11.0)
+                            .color(muted(ui)),
+                    );
+                },
+            );
+            return;
+        }
+
+        if self.drops_account.is_none()
+            || !accounts
+                .iter()
+                .any(|account| Some(account.id) == self.drops_account)
+        {
+            self.drops_account = accounts.first().map(|account| account.id);
+        }
+        let selected_id = self.drops_account.unwrap_or(accounts[0].id);
+        let selected_name = accounts
+            .iter()
+            .find(|account| account.id == selected_id)
+            .map(|account| account.username.clone())
+            .unwrap_or_default();
+        let steam_id = accounts
+            .iter()
+            .find(|account| account.id == selected_id)
+            .map(|account| account.steam_id)
+            .unwrap_or(0);
+
+        ui.horizontal_wrapped(|ui| {
+            for account in &accounts {
+                let selected = account.id == selected_id;
+                if ui.selectable_label(selected, &account.username).clicked() && !selected {
+                    self.drops_account = Some(account.id);
+                }
+            }
+        });
+
+        let drops = crate::active_drops(steam_id);
+        let current_games = crate::account_detail(selected_id)
+            .map(|detail| detail.games)
+            .unwrap_or_default();
+
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let label = if busy {
                 strings.pick("Scanning...", "Taranıyor...", "Сканирование...")
@@ -2164,6 +2832,66 @@ impl App {
             };
             if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                 action = Some(Action::ScanDrops);
+            }
+            let addable = drops
+                .iter()
+                .filter(|drop| {
+                    drop.remaining_cards > 0
+                        && !current_games
+                            .iter()
+                            .any(|game| game.app_id == drop.app_id)
+                })
+                .count();
+            let add_label = format!(
+                "{} ({addable})",
+                strings.pick("Add all drops", "Tüm dropları ekle", "Добавить все дропы")
+            );
+            if ui
+                .add_enabled(
+                    addable > 0,
+                    egui::Button::new(add_label),
+                )
+                .clicked()
+            {
+                if let Some(detail) = crate::account_detail(selected_id) {
+                    let mut games = detail.games.clone();
+                    let mut added = 0usize;
+                    for drop in &drops {
+                        if drop.remaining_cards > 0
+                            && !games.iter().any(|game| game.app_id == drop.app_id)
+                        {
+                            games.push(GameEntry::new(drop.app_id, drop.name.clone()));
+                            added += 1;
+                        }
+                    }
+                    if added == 0 {
+                        push_log(
+                            &self.log,
+                            strings.pick(
+                                "No new drop games to add.",
+                                "Eklenecek yeni drop oyunu yok.",
+                                "Нет новых игр с дропами.",
+                            ),
+                        );
+                    } else {
+                        match crate::save_account_presence(
+                            selected_id,
+                            detail.custom_title.clone(),
+                            detail.persona_state,
+                            games,
+                        ) {
+                            Ok(()) => push_log(
+                                &self.log,
+                                format!(
+                                    "{} {added} {}",
+                                    strings.pick("Added", "Eklendi", "Добавлено"),
+                                    strings.pick("drop games to", "drop oyunu:", "игр с дропами:"),
+                                ) + " " + &selected_name,
+                            ),
+                            Err(error) => push_log(&self.log, error),
+                        }
+                    }
+                }
             }
             if busy {
                 ui.spinner();
@@ -2246,55 +2974,126 @@ impl App {
             strings.active_drops_title,
             true,
             |ui| {
-                if accounts.is_empty() {
-                    ui.label(RichText::new(strings.no_accounts).strong());
-                    ui.label(
-                        RichText::new(strings.no_accounts_hint)
-                            .size(11.0)
-                            .color(muted(ui)),
-                    );
-                }
-                for account in &accounts {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&account.username).strong());
-                        if let Some(cards) = account.card_count {
-                            icons::label_inline(
-                                ui,
-                                Icon::Card,
-                                &format!("{cards} {}", strings.pick("cards", "kart", "карт")),
-                                10.5,
-                                muted(ui),
-                            );
-                        }
-                    });
-
-                    let drops = crate::active_drops(account.steam_id);
-                    if drops.is_empty() {
-                        ui.label(
-                            RichText::new(strings.pick(
-                                "No cached drops. Run a scan.",
-                                "Önbellekte drop yok. Tarama başlatın.",
-                                "Нет кэшированных дропов. Запустите сканирование.",
-                            ))
-                            .size(11.0)
-                            .color(muted(ui)),
-                        );
-                    } else {
-                        for drop in drops {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&drop.name).size(11.0));
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {}",
-                                        drop.remaining_cards, strings.badge_cards_left
-                                    ))
-                                    .size(10.5)
-                                    .color(theme::warning(ui)),
-                                );
-                            });
+                let queued = drops
+                    .iter()
+                    .filter(|drop| {
+                        current_games
+                            .iter()
+                            .any(|game| game.app_id == drop.app_id)
+                    })
+                    .count();
+                let pending = drops.len().saturating_sub(queued);
+                ui.horizontal_wrapped(|ui| {
+                    for (filter, label, count) in [
+                        (
+                            DropsFilter::All,
+                            strings.pick("All", "Tümü", "Все"),
+                            drops.len(),
+                        ),
+                        (
+                            DropsFilter::Queued,
+                            strings.pick("Queued", "Kuyrukta", "В очереди"),
+                            queued,
+                        ),
+                        (
+                            DropsFilter::Pending,
+                            strings.pick("Pending", "Bekleyen", "Ожидают"),
+                            pending,
+                        ),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.drops_filter == filter,
+                                format!("{label} ({count})"),
+                            )
+                            .clicked()
+                        {
+                            self.drops_filter = filter;
                         }
                     }
-                    ui.add_space(6.0);
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&selected_name).strong());
+                    if let Some(cards) = accounts
+                        .iter()
+                        .find(|account| account.id == selected_id)
+                        .and_then(|account| account.card_count)
+                    {
+                        icons::label_inline(
+                            ui,
+                            Icon::Card,
+                            &format!("{cards} {}", strings.pick("cards", "kart", "карт")),
+                            10.5,
+                            muted(ui),
+                        );
+                    }
+                });
+
+                if drops.is_empty() {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "No cached drops. Run a scan.",
+                            "Önbellekte drop yok. Tarama başlatın.",
+                            "Нет кэшированных дропов. Запустите сканирование.",
+                        ))
+                        .size(11.0)
+                        .color(muted(ui)),
+                    );
+                } else {
+                    let filtered: Vec<_> = drops
+                        .iter()
+                        .filter(|drop| {
+                            let is_queued = current_games
+                                .iter()
+                                .any(|game| game.app_id == drop.app_id);
+                            match self.drops_filter {
+                                DropsFilter::Queued if !is_queued => false,
+                                DropsFilter::Pending if is_queued => false,
+                                _ => true,
+                            }
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Nothing in this filter.",
+                                "Bu filtrede sonuç yok.",
+                                "В этом фильтре пусто.",
+                            ))
+                            .size(10.5)
+                            .color(muted(ui)),
+                        );
+                    }
+                    for drop in filtered {
+                        let is_queued = current_games
+                            .iter()
+                            .any(|game| game.app_id == drop.app_id);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&drop.name).size(11.0));
+                            pill(
+                                ui,
+                                if is_queued {
+                                    strings.pick("Queued", "Kuyrukta", "В очереди")
+                                } else {
+                                    strings.pick("Pending", "Bekliyor", "Ожидает")
+                                },
+                                if is_queued {
+                                    theme::success(ui)
+                                } else {
+                                    theme::warning(ui)
+                                },
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    drop.remaining_cards, strings.badge_cards_left
+                                ))
+                                .size(10.5)
+                                .color(theme::warning(ui)),
+                            );
+                        });
+                    }
                 }
             },
         );
@@ -2385,6 +3184,7 @@ impl App {
                 if ui.selectable_label(selected, &account.username).clicked() && !selected {
                     self.inventory_account = Some(account.id);
                     self.inventory_game = None;
+                    self.inventory_selected.clear();
                 }
             }
         });
@@ -2672,6 +3472,54 @@ impl App {
                     }
                 });
 
+                let all_visible_ids: Vec<String> =
+                    filtered.iter().map(|item| item.asset_id.clone()).collect();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button(strings.pick("Select all", "Tümünü seç", "Выбрать все"))
+                        .clicked()
+                    {
+                        for id in &all_visible_ids {
+                            self.inventory_selected.insert(id.clone());
+                        }
+                    }
+                    if ui
+                        .small_button(strings.pick("Clear", "Temizle", "Очистить"))
+                        .clicked()
+                    {
+                        self.inventory_selected.clear();
+                    }
+                    let candidates = supbooster_core::inventory::find_auto_sell_candidates(
+                        steam_id,
+                        &self.settings,
+                    )
+                    .len();
+                    let label = format!(
+                        "{} ({candidates})",
+                        strings.pick(
+                            "Smart auto-sell",
+                            "Akıllı auto-sell",
+                            "Умная автопродажа"
+                        )
+                    );
+                    if ui
+                        .add_enabled(candidates > 0, egui::Button::new(label).small())
+                        .clicked()
+                    {
+                        match crate::smart_auto_sell(selected_id) {
+                            Ok(()) => push_log(
+                                &self.log,
+                                strings.pick(
+                                    "Smart auto-sell started.",
+                                    "Akıllı auto-sell başlatıldı.",
+                                    "Автопродажа запущена.",
+                                ),
+                            ),
+                            Err(error) => push_log(&self.log, error),
+                        }
+                    }
+                });
+
                 if filtered.is_empty() {
                     ui.label(
                         RichText::new(strings.pick(
@@ -2708,7 +3556,15 @@ impl App {
                                 .color(accent(ui)),
                         );
                     }
-                    ui.horizontal_wrapped(|ui| {
+                    let mut checked = self.inventory_selected.contains(&item.asset_id);
+                    let row = ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                self.inventory_selected.insert(item.asset_id.clone());
+                            } else {
+                                self.inventory_selected.remove(&item.asset_id);
+                            }
+                        }
                         let icon_kind = if item.app_id == 753 {
                             Icon::Card
                         } else {
@@ -2751,12 +3607,95 @@ impl App {
                             );
                         }
                     });
+                    row.response.context_menu(|ui| {
+                        let raw_name = if item.market_hash_name.trim().is_empty() {
+                            &item.name
+                        } else {
+                            &item.market_hash_name
+                        };
+                        let key = supbooster_core::trade_rules::normalize_rule_key(raw_name);
+                        if !key.is_empty() {
+                            let name_locked = self
+                                .settings
+                                .locked_market_hash_names
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(&key));
+                            let label = if name_locked {
+                                strings.pick(
+                                    "Unlock item name",
+                                    "Eşya adı kilidini aç",
+                                    "Разблокировать имя",
+                                )
+                            } else {
+                                strings.pick(
+                                    "Lock item name",
+                                    "Eşya adını kilitle",
+                                    "Заблокировать имя",
+                                )
+                            };
+                            if ui.button(label).clicked() {
+                                supbooster_core::trade_rules::toggle_locked_name(
+                                    &mut self.settings,
+                                    raw_name,
+                                );
+                                self.mark_dirty();
+                            }
+                            let whitelisted = self
+                                .settings
+                                .whitelist_market_hash_names
+                                .iter()
+                                .any(|name| name.eq_ignore_ascii_case(&key));
+                            let label = if whitelisted {
+                                strings.pick(
+                                    "Remove from whitelist",
+                                    "Beyaz listeden çıkar",
+                                    "Убрать из белого списка",
+                                )
+                            } else {
+                                strings.pick(
+                                    "Add to whitelist",
+                                    "Beyaz listeye ekle",
+                                    "В белый список",
+                                )
+                            };
+                            if ui.button(label).clicked() {
+                                supbooster_core::trade_rules::toggle_whitelist_name(
+                                    &mut self.settings,
+                                    raw_name,
+                                );
+                                self.mark_dirty();
+                            }
+                        }
+                        let asset_locked = self
+                            .settings
+                            .locked_asset_ids
+                            .iter()
+                            .any(|asset| asset == &item.asset_id);
+                        let label = if asset_locked {
+                            strings.pick(
+                                "Unlock this copy",
+                                "Bu kopyanın kilidini aç",
+                                "Разблокировать копию",
+                            )
+                        } else {
+                            strings.pick(
+                                "Lock this copy",
+                                "Bu kopyayı kilitle",
+                                "Заблокировать копию",
+                            )
+                        };
+                        if ui.button(label).clicked() {
+                            if asset_locked {
+                                self.settings
+                                    .locked_asset_ids
+                                    .retain(|asset| asset != &item.asset_id);
+                            } else {
+                                self.settings.locked_asset_ids.push(item.asset_id.clone());
+                            }
+                            self.mark_dirty();
+                        }
+                    });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!("{} · #{}", item.game_name, item.app_id))
-                                .size(9.5)
-                                .color(muted(ui)),
-                        );
                         if let Some(price) = item.market_price {
                             ui.label(
                                 RichText::new(currency.format_usd(price))
@@ -2778,6 +3717,203 @@ impl App {
                             self.inventory_history = Some(item.market_hash_name.clone());
                         }
                     });
+                }
+
+                let selected_items: Vec<&InventoryItem> = filtered
+                    .iter()
+                    .copied()
+                    .filter(|item| self.inventory_selected.contains(&item.asset_id))
+                    .collect();
+                if !selected_items.is_empty() {
+                    let strategy = self.inventory_sell_strategy;
+                    let offset = self.inventory_sell_offset;
+                    let gross: f64 = selected_items
+                        .iter()
+                        .filter_map(|item| {
+                            item.market_price.map(|price| strategy.compute_price(price, offset))
+                        })
+                        .sum();
+                    let net: f64 = selected_items
+                        .iter()
+                        .filter_map(|item| {
+                            item.market_price.map(|price| {
+                                supbooster_core::inventory::calculate_seller_receives(
+                                    strategy.compute_price(price, offset),
+                                )
+                            })
+                        })
+                        .sum();
+
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            accent(ui).r(),
+                            accent(ui).g(),
+                            accent(ui).b(),
+                            20,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, accent(ui)))
+                        .rounding(10.0)
+                        .inner_margin(egui::Margin::symmetric(9.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        strings.pick("Selected", "Seçili", "Выбрано"),
+                                        selected_items.len()
+                                    ))
+                                    .size(11.0)
+                                    .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        strings.pick("gross", "brüt", "валовой"),
+                                        currency.format_usd(gross)
+                                    ))
+                                    .size(10.0)
+                                    .color(theme::warning(ui)),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        strings.pick("net", "net", "чистый"),
+                                        currency.format_usd(net)
+                                    ))
+                                    .size(10.0)
+                                    .color(theme::success(ui)),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let strategy_label = |value: SellStrategy| -> &str {
+                                    match value {
+                                        SellStrategy::Undercut => strings.pick(
+                                            "Undercut",
+                                            "Altına kır",
+                                            "Ниже рынка",
+                                        ),
+                                        SellStrategy::QuickSell => {
+                                            strings.pick("Quick sell", "Hızlı sat", "Быстро")
+                                        }
+                                        SellStrategy::MarketPrice => strings.pick(
+                                            "Market price",
+                                            "Pazar fiyatı",
+                                            "Цена рынка",
+                                        ),
+                                        SellStrategy::CustomOffset => strings.pick(
+                                            "Custom offset",
+                                            "Özel ofset",
+                                            "Свой отступ",
+                                        ),
+                                        SellStrategy::HighestBuyOrder => strings.pick(
+                                            "Highest buy order",
+                                            "En yüksek alım",
+                                            "Лучший ордер",
+                                        ),
+                                    }
+                                };
+                                egui::ComboBox::from_id_salt("inventory_sell_strategy")
+                                    .width(150.0)
+                                    .selected_text(strategy_label(self.inventory_sell_strategy))
+                                    .show_ui(ui, |ui| {
+                                        for option in [
+                                            SellStrategy::Undercut,
+                                            SellStrategy::QuickSell,
+                                            SellStrategy::MarketPrice,
+                                            SellStrategy::CustomOffset,
+                                            SellStrategy::HighestBuyOrder,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.inventory_sell_strategy,
+                                                option,
+                                                strategy_label(option),
+                                            );
+                                        }
+                                    });
+                                if self.inventory_sell_strategy == SellStrategy::CustomOffset {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.inventory_sell_offset)
+                                            .range(-95.0..=95.0)
+                                            .speed(0.5)
+                                            .suffix(" %"),
+                                    );
+                                }
+                            });
+                            if self.inventory_sell_confirm {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}?",
+                                        strings.pick(
+                                            "Sell these items now:",
+                                            "Bu eşyalar şimdi satılsın:",
+                                            "Продать эти предметы:"
+                                        ),
+                                        selected_items.len()
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::warning(ui)),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(strings.pick("Confirm", "Onayla", "Подтвердить"))
+                                        .clicked()
+                                    {
+                                        let ids: Vec<String> = selected_items
+                                            .iter()
+                                            .map(|item| item.asset_id.clone())
+                                            .collect();
+                                        match crate::sell_selected(
+                                            selected_id,
+                                            ids,
+                                            self.inventory_sell_strategy,
+                                            self.inventory_sell_offset,
+                                        ) {
+                                            Ok(()) => push_log(
+                                                &self.log,
+                                                strings.pick(
+                                                    "Selling selected items...",
+                                                    "Seçili eşyalar satılıyor...",
+                                                    "Продажа выбранных...",
+                                                ),
+                                            ),
+                                            Err(error) => push_log(&self.log, error),
+                                        }
+                                        self.inventory_sell_confirm = false;
+                                        self.inventory_selected.clear();
+                                    }
+                                    if ui
+                                        .button(strings.pick("Cancel", "İptal", "Отмена"))
+                                        .clicked()
+                                    {
+                                        self.inventory_sell_confirm = false;
+                                    }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(strings.pick(
+                                            "Sell selected",
+                                            "Seçilenleri sat",
+                                            "Продать выбранные",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.inventory_sell_confirm = true;
+                                    }
+                                    if ui
+                                        .button(strings.pick(
+                                            "Clear selection",
+                                            "Seçimi temizle",
+                                            "Снять выбор",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.inventory_selected.clear();
+                                    }
+                                });
+                            }
+                        });
                 }
             },
         );
@@ -2813,6 +3949,29 @@ impl App {
                     }
                     if listings_busy {
                         ui.spinner();
+                    }
+                    if ui
+                        .add_enabled(
+                            !listings_busy,
+                            egui::Button::new(strings.pick(
+                                "Reprice undercut",
+                                "Fiyat kırılanları yenile",
+                                "Переоценить",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        match crate::reprice_listings(selected_id) {
+                            Ok(()) => push_log(
+                                &self.log,
+                                strings.pick(
+                                    "Repricing undercut listings...",
+                                    "Fiyat kırılan ilanlar yenileniyor...",
+                                    "Переоценка лотов...",
+                                ),
+                            ),
+                            Err(error) => push_log(&self.log, error),
+                        }
                     }
                 });
                 if let Some(message) = &market_message {
@@ -3014,6 +4173,844 @@ impl App {
     }
 
     fn trade_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        let accounts = crate::account_views();
+        let accent = accent(ui);
+
+        if let Some((ok, value)) = crate::take_trade_url_result() {
+            if ok {
+                self.trade_url_text = value.clone();
+                self.settings.auto_send_main_trade_url = value;
+                self.mark_dirty();
+                push_log(
+                    &self.log,
+                    strings.pick(
+                        "Trade URL fetched.",
+                        "Takas bağlantısı alındı.",
+                        "Ссылка обмена получена.",
+                    ),
+                );
+            } else {
+                push_log(
+                    &self.log,
+                    format!(
+                        "{}{value}",
+                        strings.pick(
+                            "Trade URL error: ",
+                            "Takas bağlantısı hatası: ",
+                            "Ошибка ссылки обмена: "
+                        )
+                    ),
+                );
+            }
+        }
+
+        ui.label(RichText::new(strings.tab_trade_balance).size(20.0).strong());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (subtab, label) in [
+                (
+                    TradeSubTab::Consolidate,
+                    strings.pick("Consolidate", "Topla", "Собрать"),
+                ),
+                (
+                    TradeSubTab::Balance,
+                    strings.pick("Balance", "Bakiye", "Баланс"),
+                ),
+            ] {
+                if ui
+                    .selectable_label(self.trade_subtab == subtab, label)
+                    .clicked()
+                {
+                    self.trade_subtab = subtab;
+                }
+            }
+            let _ = accent;
+        });
+        ui.add_space(6.0);
+
+        match self.trade_subtab {
+            TradeSubTab::Consolidate => self.trade_consolidate(ui, strings, &accounts),
+            TradeSubTab::Balance => self.trade_balance_view(ui, strings, &accounts),
+        }
+    }
+
+    fn trade_consolidate(
+        &mut self,
+        ui: &mut egui::Ui,
+        strings: &Strings,
+        accounts: &[crate::AccountRow],
+    ) {
+        let mut changed = false;
+        let accent = accent(ui);
+
+        if accounts.is_empty() {
+            ui.label(RichText::new(strings.no_accounts).size(11.0).color(muted(ui)));
+            return;
+        }
+
+        if self.trade_target.is_none()
+            || !accounts.iter().any(|account| Some(account.id) == self.trade_target)
+        {
+            self.trade_target = accounts.first().map(|account| account.id);
+        }
+        let target_id = self.trade_target.unwrap_or(accounts[0].id);
+        let target = accounts.iter().find(|account| account.id == target_id);
+
+        section(
+            ui,
+            "trade_target",
+            Icon::User,
+            strings.pick("Main target account", "Ana hedef hesap", "Основной аккаунт"),
+            true,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for account in accounts {
+                        if ui
+                            .selectable_label(
+                                self.trade_target == Some(account.id),
+                                &account.username,
+                            )
+                            .clicked()
+                        {
+                            self.trade_target = Some(account.id);
+                            self.settings.auto_send_main_steam_id = account.steam_id;
+                            self.main_steam_id_text = if account.steam_id > 0 {
+                                account.steam_id.to_string()
+                            } else {
+                                String::new()
+                            };
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Main trade URL (optional):",
+                        "Ana takas bağlantısı (isteğe bağlı):",
+                        "Ссылка обмена (необязательно):",
+                    ))
+                    .size(10.5)
+                    .color(muted(ui)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.trade_url_text)
+                                .hint_text("https://steamcommunity.com/tradeoffer/new/?partner=...")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        self.settings.auto_send_main_trade_url = self.trade_url_text.clone();
+                        changed = true;
+                    }
+                    if ui
+                        .small_button(strings.pick(
+                            "Auto fetch",
+                            "Otomatik çek",
+                            "Получить",
+                        ))
+                        .clicked()
+                    {
+                        crate::request_trade_url(target_id);
+                    }
+                });
+                if let Some(target) = target {
+                    ui.label(
+                        RichText::new(format!(
+                            "SteamID: {} · {}",
+                            target.steam_id,
+                            strings.pick("QR session", "QR oturumu", "QR сессия")
+                        ))
+                        .size(9.5)
+                        .color(muted(ui)),
+                    );
+                }
+            },
+        );
+
+        section(
+            ui,
+            "trade_options",
+            Icon::Shield,
+            strings.pick("Sending rules", "Gönderim kuralları", "Правила отправки"),
+            false,
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.trade_cards_only,
+                        strings.pick(
+                            "Cards only",
+                            "Sadece kartlar",
+                            "Только карты",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_send_drops_to_main,
+                        strings.pick(
+                            "Auto-send drops only",
+                            "Sadece drop'ları otomatik gönder",
+                            "Автоотправка только дропов",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_send_all_items_to_main,
+                        strings.pick(
+                            "Auto-send all items",
+                            "Tüm eşyaları otomatik gönder",
+                            "Автоотправка всех предметов",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.whitelist_enabled,
+                        strings.pick(
+                            "Whitelist mode (only listed items are traded)",
+                            "Beyaz liste modu (sadece listedekiler takas edilir)",
+                            "Режим белого списка",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "Keep copies:",
+                            "Tutulacak kopya:",
+                            "Оставить копий:",
+                        ))
+                        .size(10.5),
+                    );
+                    ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(80.0);
+                    if ui
+                        .add(egui::Slider::new(
+                            &mut self.settings.trade_keep_min_copies,
+                            1..=10,
+                        ))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "Chunk size:",
+                            "Parça boyutu:",
+                            "Размер партии:",
+                        ))
+                        .size(10.5),
+                    );
+                    ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(80.0);
+                    if ui
+                        .add(egui::Slider::new(
+                            &mut self.settings.trade_chunk_size,
+                            1..=255,
+                        ))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} · {} {} · {} {}",
+                        self.settings.locked_market_hash_names.len(),
+                        strings.pick("locked names", "kilitli isim", "забл. имён"),
+                        self.settings.locked_asset_ids.len(),
+                        strings.pick("locked assets", "kilitli eşya", "забл. предметов"),
+                        self.settings.whitelist_market_hash_names.len(),
+                        strings.pick("whitelisted", "beyaz listede", "в белом списке"),
+                    ))
+                    .size(9.5)
+                    .color(muted(ui)),
+                );
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Lock/whitelist lists are edited from item context menus.",
+                        "Kilit/beyaz liste, eşya sağ tık menüsünden düzenlenir.",
+                        "Списки задаются в контекстном меню предметов.",
+                    ))
+                    .size(9.5)
+                    .color(muted(ui)),
+                );
+            },
+        );
+
+        ui.add_space(6.0);
+        section(
+            ui,
+            "trade_sources",
+            Icon::Trade,
+            strings.pick("Source accounts", "Kaynak hesaplar", "Исходные аккаунты"),
+            true,
+            |ui| {
+                let mut selectable: Vec<(u64, String, usize)> = Vec::new();
+                for account in accounts {
+                    if account.id == target_id || account.steam_id == 0 {
+                        continue;
+                    }
+                    let eligible = crate::inventory_items(account.steam_id)
+                        .iter()
+                        .filter(|item| {
+                            item.tradable
+                                && (!self.trade_cards_only || item.app_id == 753)
+                                && is_item_allowed_for_trade(item, &self.settings)
+                        })
+                        .count();
+                    selectable.push((account.id, account.username.clone(), eligible));
+                }
+                if selectable.is_empty() {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "No other accounts to consolidate from.",
+                            "Toplanacak başka hesap yok.",
+                            "Нет других аккаунтов.",
+                        ))
+                        .size(10.5)
+                        .color(muted(ui)),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .small_button(strings.pick(
+                                "Select all",
+                                "Tümünü seç",
+                                "Выбрать все",
+                            ))
+                            .clicked()
+                        {
+                            for (id, _, eligible) in &selectable {
+                                if *eligible > 0 {
+                                    self.trade_sources.insert(*id);
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button(strings.pick(
+                                "Clear",
+                                "Temizle",
+                                "Очистить",
+                            ))
+                            .clicked()
+                        {
+                            self.trade_sources.clear();
+                        }
+                    });
+                    for (id, username, eligible) in &selectable {
+                        let mut selected = self.trade_sources.contains(id);
+                        if ui
+                            .checkbox(
+                                &mut selected,
+                                format!(
+                                    "{username} — {eligible} {}",
+                                    strings.pick("items", "eşya", "предм.")
+                                ),
+                            )
+                            .changed()
+                        {
+                            if selected {
+                                self.trade_sources.insert(*id);
+                            } else {
+                                self.trade_sources.remove(id);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+
+        let busy = crate::trade_results().1;
+        ui.horizontal_wrapped(|ui| {
+            let label = if busy {
+                strings.pick("Sending...", "Gönderiliyor...", "Отправка...")
+            } else {
+                strings.pick(
+                    "Create trade offer(s)",
+                    "Takas teklifi oluştur",
+                    "Создать обмен",
+                )
+            };
+            if ui
+                .add_enabled(
+                    !busy && !self.trade_sources.is_empty(),
+                    egui::Button::new(label),
+                )
+                .clicked()
+            {
+                let sources: Vec<u64> = self.trade_sources.iter().copied().collect();
+                match crate::run_consolidate(target_id, sources, self.trade_cards_only) {
+                    Ok(()) => push_log(
+                        &self.log,
+                        strings.pick(
+                            "Trade batch started.",
+                            "Takas partisi başlatıldı.",
+                            "Пакет обменов запущен.",
+                        ),
+                    ),
+                    Err(error) => push_log(&self.log, error),
+                }
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        let message = crate::action_message();
+        if !message.is_empty() {
+            ui.label(RichText::new(message).size(10.0).color(accent));
+        }
+        ui.label(
+            RichText::new(strings.mobile_2fa_notice)
+                .size(10.0)
+                .color(theme::warning(ui)),
+        );
+
+        let (results, _) = crate::trade_results();
+        if !results.is_empty() {
+            ui.add_space(6.0);
+            section(
+                ui,
+                "trade_results",
+                Icon::Send,
+                strings.pick("Offer status", "Teklif durumu", "Статус обменов"),
+                true,
+                |ui| {
+                    for result in results.iter().rev().take(20) {
+                        let color = if result.status == "Error" {
+                            theme::danger(ui)
+                        } else if result.status == "Pending" {
+                            theme::warning(ui)
+                        } else {
+                            theme::success(ui)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, &result.status, color);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} → {} · {}",
+                                    result.source, result.target, result.item_count
+                                ))
+                                .size(10.0),
+                            );
+                        });
+                        if !result.message.trim().is_empty() {
+                            ui.label(
+                                RichText::new(&result.message).size(9.5).color(muted(ui)),
+                            );
+                        }
+                    }
+                },
+            );
+        }
+
+        ui.add_space(6.0);
+        section(
+            ui,
+            "trade_gifts",
+            Icon::Gift,
+            strings.pick("Gifts & friends", "Hediyeler & arkadaşlar", "Подарки и друзья"),
+            false,
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_accept_incoming_gifts,
+                        strings.pick(
+                            "Auto-accept incoming gifts",
+                            "Gelen hediyeleri otomatik kabul et",
+                            "Авто-принятие подарков",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(strings.pick(
+                            "Accept gifts now",
+                            "Hediyeleri şimdi kabul et",
+                            "Принять подарки",
+                        ))
+                        .clicked()
+                    {
+                        match crate::accept_gifts(target_id) {
+                            Ok(()) => push_log(
+                                &self.log,
+                                strings.pick(
+                                    "Accepting gifts...",
+                                    "Hediyeler kabul ediliyor...",
+                                    "Принятие подарков...",
+                                ),
+                            ),
+                            Err(error) => push_log(&self.log, error),
+                        }
+                    }
+                    if ui
+                        .button(strings.pick(
+                            "Add alts as friends",
+                            "Altları arkadaş ekle",
+                            "Добавить альтов в друзья",
+                        ))
+                        .clicked()
+                    {
+                        match crate::friend_alts(target_id) {
+                            Ok(()) => push_log(
+                                &self.log,
+                                strings.pick(
+                                    "Sending friend requests...",
+                                    "Arkadaşlık istekleri gönderiliyor...",
+                                    "Отправка запросов...",
+                                ),
+                            ),
+                            Err(error) => push_log(&self.log, error),
+                        }
+                    }
+                });
+            },
+        );
+
+        // Badge set & gem advisor + duplicate catcher.
+        let inventories: Vec<Vec<InventoryItem>> = accounts
+            .iter()
+            .map(|account| crate::inventory_items(account.steam_id))
+            .collect();
+        let slices: Vec<&[InventoryItem]> = inventories.iter().map(|items| items.as_slice()).collect();
+        let duplicates = collect_duplicates_across_accounts(
+            &slices,
+            &self.settings,
+            self.settings.trade_keep_min_copies,
+        );
+        let badges = summarize_badge_sets_and_gems(&slices, 0.03);
+        if duplicates.excess_copy_count > 0 || !badges.is_empty() {
+            section(
+                ui,
+                "trade_advisor",
+                Icon::Chart,
+                strings.pick(
+                    "Badge set & gem advisor",
+                    "Rozet seti & cevher danışmanı",
+                    "Советник по наборам",
+                ),
+                false,
+                |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} · {} {} · {} {}",
+                            duplicates.distinct_duplicate_names,
+                            strings.pick("duplicate names", "kopya isim", "дублей"),
+                            duplicates.excess_copy_count,
+                            strings.pick("excess copies", "fazla kopya", "лишних копий"),
+                            duplicates.excluded_locked_count,
+                            strings.pick("locked excluded", "kilitli hariç", "заблокировано"),
+                        ))
+                        .size(10.0)
+                        .color(theme::warning(ui)),
+                    );
+                    for badge in badges.iter().take(20) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&badge.game_name).size(10.5).strong());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}/{} · {} dup · {} gem",
+                                    badge.unique_cards,
+                                    badge.total_cards,
+                                    badge.duplicate_cards,
+                                    badge.gem_candidates
+                                ))
+                                .size(9.5)
+                                .color(muted(ui)),
+                            );
+                        });
+                    }
+                },
+            );
+        }
+
+        let history = crate::trade_history();
+        if !history.is_empty() {
+            section(
+                ui,
+                "trade_history",
+                Icon::Clock,
+                strings.pick("Trade history", "Takas geçmişi", "История обменов"),
+                false,
+                |ui| {
+                    if ui
+                        .small_button(strings.pick(
+                            "Clear history",
+                            "Geçmişi temizle",
+                            "Очистить",
+                        ))
+                        .clicked()
+                    {
+                        crate::clear_trade_history();
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("trade_history_list")
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for entry in history.iter().rev().take(25) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&entry.timestamp)
+                                            .size(9.0)
+                                            .color(muted(ui)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} → {} · {}",
+                                            entry.source_username,
+                                            entry.target_username,
+                                            entry.item_count
+                                        ))
+                                        .size(9.5),
+                                    );
+                                    ui.label(
+                                        RichText::new(&entry.status)
+                                            .size(9.0)
+                                            .color(if entry.status == "Error" {
+                                                theme::danger(ui)
+                                            } else {
+                                                theme::success(ui)
+                                            }),
+                                    );
+                                });
+                            }
+                        });
+                },
+            );
+        }
+
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn trade_balance_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        strings: &Strings,
+        accounts: &[crate::AccountRow],
+    ) {
+        let currency = self.settings.display_currency;
+        let mut total_value = 0.0f64;
+        let mut total_cards = 0usize;
+        let mut total_sold = 0u64;
+        let mut total_gross = 0.0f64;
+        let mut total_net = 0.0f64;
+        let mut total_hours = 0.0f64;
+
+        let mut rows: Vec<(u64, String, u64, f64, usize, u64, f64, f64, f64)> = Vec::new();
+        for account in accounts {
+            let items = crate::inventory_items(account.steam_id);
+            let mut value = 0.0f64;
+            let mut cards = 0usize;
+            for item in &items {
+                if let Some(price) = item.market_price {
+                    value += price * f64::from(item.amount.max(1));
+                }
+                if item.app_id == 753 {
+                    cards += item.amount.max(1) as usize;
+                }
+            }
+            total_value += value;
+            total_cards += cards;
+            total_sold += account.total_items_sold;
+            total_gross += account.total_gross_earned;
+            total_net += account.total_net_earned;
+            total_hours += account.hours_boosted;
+            rows.push((
+                account.id,
+                account.username.clone(),
+                account.steam_id,
+                value,
+                cards,
+                account.total_items_sold,
+                account.total_gross_earned,
+                account.total_net_earned,
+                account.hours_boosted,
+            ));
+        }
+
+        let card_width = ((ui.available_width() - 8.0) / 2.0).max(120.0);
+        egui::Grid::new("balance_stat_grid")
+            .num_columns(2)
+            .spacing([8.0, 8.0])
+            .show(ui, |ui| {
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Coin,
+                    &currency.format_usd(total_value),
+                    strings.pick("Inventory value", "Envanter değeri", "Стоимость"),
+                    theme::success(ui),
+                );
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Card,
+                    &total_cards.to_string(),
+                    strings.pick("Cards earned", "Kazanılan kart", "Карты"),
+                    accent(ui),
+                );
+                ui.end_row();
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Chart,
+                    &format!("${total_net:.2}"),
+                    strings.pick("Net sold", "Net satış", "Чистая продажа"),
+                    theme::warning(ui),
+                );
+                stat_card(
+                    ui,
+                    card_width,
+                    Icon::Clock,
+                    &format!("{total_hours:.0}h"),
+                    strings.pick("Total hours", "Toplam saat", "Часы"),
+                    accent(ui),
+                );
+                ui.end_row();
+            });
+
+        ui.label(
+            RichText::new(format!(
+                "{}: {total_sold} · {}: ${total_gross:.2}",
+                strings.pick("Items sold", "Satılan eşya", "Продано"),
+                strings.pick("Gross", "Brüt", "Валовой")
+            ))
+            .size(10.0)
+            .color(muted(ui)),
+        );
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(strings.pick(
+                    "Refresh all values",
+                    "Tüm değerleri yenile",
+                    "Обновить значения",
+                ))
+                .clicked()
+            {
+                crate::refresh_inventory();
+            }
+            if ui
+                .button(strings.pick(
+                    "Reset statistics",
+                    "İstatistikleri sıfırla",
+                    "Сбросить статистику",
+                ))
+                .clicked()
+            {
+                crate::reset_account_stats();
+            }
+            if ui
+                .button(strings.pick("CSV export", "CSV dışa aktar", "Экспорт CSV"))
+                .clicked()
+            {
+                self.run_action(Action::ExportAccountsCsv, ui.ctx());
+            }
+        });
+
+        ui.add_space(6.0);
+        section(
+            ui,
+            "balance_accounts",
+            Icon::Users,
+            strings.pick("Account balances", "Hesap bilançoları", "Балансы аккаунтов"),
+            true,
+            |ui| {
+                if rows.is_empty() {
+                    ui.label(RichText::new(strings.no_accounts).size(11.0).color(muted(ui)));
+                }
+                for (id, username, steam_id, value, cards, sold, gross, net, hours) in &rows {
+                    egui::Frame::none()
+                        .fill(theme::card_fill(ui.ctx()))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                        ))
+                        .rounding(10.0)
+                        .inner_margin(egui::Margin::same(9.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if ui
+                                .selectable_label(false, RichText::new(username).strong())
+                                .clicked()
+                            {
+                                self.open_account(*id);
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        currency.format_usd(*value),
+                                        strings.pick("value", "değer", "стоимость")
+                                    ))
+                                    .size(10.0)
+                                    .color(theme::success(ui)),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{cards} {}",
+                                        strings.pick("cards", "kart", "карт")
+                                    ))
+                                    .size(10.0)
+                                    .color(accent(ui)),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        sold,
+                                        strings.pick("sold", "satılan", "продано")
+                                    ))
+                                    .size(10.0)
+                                    .color(muted(ui)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("${net:.2} net · ${gross:.2} gross"))
+                                        .size(10.0)
+                                        .color(theme::warning(ui)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{hours:.1}h"))
+                                        .size(10.0)
+                                        .color(muted(ui)),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(format!("SteamID {steam_id}"))
+                                    .size(9.0)
+                                    .color(muted(ui)),
+                            );
+                        });
+                    ui.add_space(5.0);
+                }
+            },
+        );
+    }
+
+    fn trade_tab_legacy(&mut self, ui: &mut egui::Ui, strings: &Strings) {
         let mut changed = false;
         let accounts = crate::account_views();
         let currency = self.settings.display_currency;
@@ -3294,6 +5291,586 @@ impl App {
                 },
             );
         }
+
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    fn accounts_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        if let Some(id) = self.selected_account {
+            self.account_detail_tab(ui, strings, id);
+            return;
+        }
+
+        let accounts = crate::account_views();
+        let accent = accent(ui);
+
+        ui.label(
+            RichText::new(strings.pick("Accounts", "Hesaplar", "Аккаунты"))
+                .size(20.0)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if icons::button(
+                ui,
+                Icon::Play,
+                strings.pick("Start all", "Tümünü başlat", "Запустить все"),
+                theme::success(ui),
+            ) {
+                self.run_action(Action::StartAll, ui.ctx());
+            }
+            if icons::button(
+                ui,
+                Icon::Stop,
+                strings.pick("Stop all", "Tümünü durdur", "Остановить все"),
+                theme::danger(ui),
+            ) {
+                self.run_action(Action::StopAll, ui.ctx());
+            }
+            if icons::button(
+                ui,
+                Icon::Restart,
+                strings.pick("Restart all", "Tümünü yenile", "Перезапустить все"),
+                accent,
+            ) {
+                let ids: Vec<u64> = accounts.iter().map(|account| account.id).collect();
+                for id in ids {
+                    let _ = crate::restart_account(id);
+                }
+            }
+        });
+
+        let message = crate::action_message();
+        if !message.is_empty() {
+            ui.label(
+                RichText::new(message)
+                    .size(10.5)
+                    .color(theme::warning(ui)),
+            );
+        }
+
+        ui.add_space(6.0);
+        self.add_account_section(ui, strings);
+        self.game_search_section(ui, strings);
+
+        section(
+            ui,
+            "accounts_full",
+            Icon::Users,
+            &format!(
+                "{} ({})",
+                strings.pick("Account list", "Hesap listesi", "Список аккаунтов"),
+                accounts.len()
+            ),
+            true,
+            |ui| {
+                if accounts.is_empty() {
+                    ui.label(RichText::new(strings.no_accounts).strong());
+                    ui.label(
+                        RichText::new(strings.no_accounts_hint)
+                            .size(11.0)
+                            .color(muted(ui)),
+                    );
+                    return;
+                }
+                for account in &accounts {
+                    if account_card(ui, account, strings) {
+                        self.open_account(account.id);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if account.has_2fa {
+                            pill(
+                                ui,
+                                strings.pick("2FA ready", "2FA hazır", "2FA готов"),
+                                theme::success(ui),
+                            );
+                        } else {
+                            pill(
+                                ui,
+                                strings.pick("No 2FA", "2FA yok", "Нет 2FA"),
+                                muted(ui),
+                            );
+                        }
+                        if account.has_identity_secret {
+                            pill(
+                                ui,
+                                strings.pick(
+                                    "Market confirm",
+                                    "Pazar onayı",
+                                    "Подтверждение",
+                                ),
+                                accent,
+                            );
+                        }
+                        if let Some(persona) = &account.persona_name {
+                            if !persona.trim().is_empty() {
+                                ui.label(RichText::new(persona).size(10.0).color(muted(ui)));
+                            }
+                        }
+                        if account.total_cards_earned > 0 {
+                            icons::label_inline(
+                                ui,
+                                Icon::Card,
+                                &account.total_cards_earned.to_string(),
+                                10.0,
+                                muted(ui),
+                            );
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if icons::button(
+                            ui,
+                            Icon::Play,
+                            strings.pick("Start", "Başlat", "Старт"),
+                            theme::success(ui),
+                        ) {
+                            let _ = crate::start_account(account.id);
+                        }
+                        if icons::button(
+                            ui,
+                            Icon::Stop,
+                            strings.pick("Stop", "Durdur", "Стоп"),
+                            theme::danger(ui),
+                        ) {
+                            let _ = crate::stop_account(account.id);
+                        }
+                        if icons::button(
+                            ui,
+                            Icon::Restart,
+                            strings.pick("Restart", "Yenile", "Перезапуск"),
+                            accent,
+                        ) {
+                            let _ = crate::restart_account(account.id);
+                        }
+                        if icons::button(
+                            ui,
+                            Icon::Shield,
+                            strings.pick("Ban check", "Ban denetle", "Проверить бан"),
+                            accent,
+                        ) {
+                            match crate::refresh_account_health(account.id) {
+                                Ok(()) => push_log(
+                                    &self.log,
+                                    strings.pick(
+                                        "Ban check started.",
+                                        "Ban denetimi başlatıldı.",
+                                        "Проверка бана запущена.",
+                                    ),
+                                ),
+                                Err(error) => push_log(&self.log, error),
+                            }
+                        }
+                        if self.delete_confirm_account == Some(account.id) {
+                            if icons::button(
+                                ui,
+                                Icon::Check,
+                                strings.pick("Confirm delete", "Silmeyi onayla", "Удалить"),
+                                theme::danger(ui),
+                            ) {
+                                match crate::delete_account(account.id) {
+                                    Ok(()) => {
+                                        self.delete_confirm_account = None;
+                                    }
+                                    Err(error) => push_log(&self.log, error),
+                                }
+                            }
+                            if ui
+                                .small_button(strings.pick("Cancel", "İptal", "Отмена"))
+                                .clicked()
+                            {
+                                self.delete_confirm_account = None;
+                            }
+                        } else if icons::button(
+                            ui,
+                            Icon::Trash,
+                            strings.pick("Delete", "Sil", "Удалить"),
+                            theme::danger(ui),
+                        ) {
+                            self.delete_confirm_account = Some(account.id);
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            },
+        );
+    }
+
+    fn logs_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        let accent = accent(ui);
+        ui.label(
+            RichText::new(strings.pick(
+                "Live logs",
+                "Canlı loglar",
+                "Живые логи",
+            ))
+            .size(20.0)
+            .strong(),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if icons::button(
+                ui,
+                Icon::Store,
+                strings.pick("Import", "İçe aktar", "Импорт"),
+                accent,
+            ) {
+                self.run_action(Action::Import, ui.ctx());
+            }
+            if ui
+                .small_button(strings.pick("CSV export", "CSV dışa aktar", "Экспорт CSV"))
+                .clicked()
+            {
+                let lines = crate::log_lines(2000)
+                    .into_iter()
+                    .map(|(level, line)| format!("{level};{line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(controller) = &self.controller {
+                    match controller.export_text("supboost-logs.csv", &lines) {
+                        Ok(()) => push_log(
+                            &self.log,
+                            strings.pick(
+                                "Log export opened.",
+                                "Log dışa aktarma açıldı.",
+                                "Экспорт логов открыт.",
+                            ),
+                        ),
+                        Err(error) => push_log(&self.log, error),
+                    }
+                }
+            }
+            if ui
+                .small_button(strings.pick("TXT export", "TXT dışa aktar", "Экспорт TXT"))
+                .clicked()
+            {
+                let lines = crate::log_lines(2000)
+                    .into_iter()
+                    .map(|(level, line)| format!("[{level}] {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(controller) = &self.controller {
+                    match controller.export_text("supboost-logs.txt", &lines) {
+                        Ok(()) => push_log(
+                            &self.log,
+                            strings.pick(
+                                "Log export opened.",
+                                "Log dışa aktarma açıldı.",
+                                "Экспорт логов открыт.",
+                            ),
+                        ),
+                        Err(error) => push_log(&self.log, error),
+                    }
+                }
+            }
+            if ui
+                .small_button(strings.pick("Copy", "Kopyala", "Копировать"))
+                .clicked()
+            {
+                let lines = crate::log_lines(2000)
+                    .into_iter()
+                    .map(|(level, line)| format!("[{level}] {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.ctx().copy_text(lines);
+                push_log(
+                    &self.log,
+                    strings.pick("Logs copied.", "Loglar kopyalandı.", "Логи скопированы."),
+                );
+            }
+            if icons::button(
+                ui,
+                Icon::Trash,
+                strings.pick("Clear", "Temizle", "Очистить"),
+                theme::danger(ui),
+            ) {
+                self.run_action(Action::ClearLog, ui.ctx());
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (filter, label) in [
+                (LogFilter::All, strings.pick("All", "Tümü", "Все")),
+                (LogFilter::Info, "Info"),
+                (LogFilter::Success, strings.pick("Success", "Başarılı", "Успех")),
+                (LogFilter::Warn, strings.pick("Warning", "Uyarı", "Внимание")),
+                (LogFilter::Error, strings.pick("Error", "Hata", "Ошибка")),
+            ] {
+                if ui
+                    .selectable_label(self.log_filter == filter, label)
+                    .clicked()
+                {
+                    self.log_filter = filter;
+                }
+            }
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.log_search)
+                .hint_text(strings.pick("Search logs...", "Loglarda ara...", "Поиск в логах..."))
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+
+        let query = self.log_search.trim().to_lowercase();
+        let mut rows: Vec<(String, String)> = crate::log_lines(2000);
+        for line in self.log.lock().unwrap().iter() {
+            rows.push((guess_log_level(line).to_string(), line.clone()));
+        }
+        rows.retain(|(level, line)| {
+            let matches_level = match self.log_filter {
+                LogFilter::All => true,
+                LogFilter::Info => level.eq_ignore_ascii_case("INFO"),
+                LogFilter::Success => level.eq_ignore_ascii_case("SUCCESS"),
+                LogFilter::Warn => level.eq_ignore_ascii_case("WARN"),
+                LogFilter::Error => level.eq_ignore_ascii_case("ERROR"),
+            };
+            let matches_query = query.is_empty() || line.to_lowercase().contains(&query);
+            matches_level && matches_query
+        });
+
+        ui.label(
+            RichText::new(format!("{}", rows.len()))
+                .size(9.5)
+                .color(muted(ui)),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("logs_tab_scroll")
+            .max_height(ui.available_height().max(200.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (level, line) in rows.iter().rev() {
+                    let color = log_level_color(ui, level);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(level)
+                                .size(8.5)
+                                .color(color)
+                                .monospace(),
+                        );
+                        ui.label(RichText::new(line).size(9.5).monospace());
+                    });
+                }
+            });
+    }
+
+    fn bot_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        let mut changed = false;
+        ui.label(
+            RichText::new(strings.pick("Bot & notifications", "Bot & bildirimler", "Бот и уведомления"))
+                .size(20.0)
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(strings.pick(
+                "Telegram and Discord notifications, custom templates and a test button.",
+                "Telegram ve Discord bildirimleri, özel şablonlar ve test butonu.",
+                "Уведомления Telegram и Discord, шаблоны и тест.",
+            ))
+            .size(10.5)
+            .color(muted(ui)),
+        );
+        ui.add_space(8.0);
+
+        section(
+            ui,
+            "bot_telegram",
+            Icon::Send,
+            strings.pick("Telegram", "Telegram", "Telegram"),
+            true,
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.telegram_enabled,
+                        strings.pick(
+                            "Enable Telegram notifications",
+                            "Telegram bildirimlerini etkinleştir",
+                            "Включить уведомления Telegram",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.telegram_bot_token)
+                            .password(true)
+                            .hint_text(strings.pick("Bot token", "Bot token", "Токен бота"))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.telegram_chat_id)
+                            .hint_text(strings.pick("Chat ID", "Chat ID", "Chat ID"))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(strings.pick("Bot language:", "Bot dili:", "Язык бота:"))
+                            .size(10.5),
+                    );
+                    for (language, label) in [
+                        (Language::English, "EN"),
+                        (Language::Turkish, "TR"),
+                        (Language::Russian, "RU"),
+                    ] {
+                        if ui
+                            .selectable_label(self.settings.telegram_language == language, label)
+                            .clicked()
+                        {
+                            self.settings.telegram_language = language;
+                            changed = true;
+                        }
+                    }
+                });
+                for (value, label) in [
+                    (
+                        &mut self.settings.telegram_notify_cards,
+                        strings.pick("Card drops", "Kart düşmeleri", "Выпадение карт"),
+                    ),
+                    (
+                        &mut self.settings.telegram_notify_afk,
+                        strings.pick("AFK replies", "AFK yanıtları", "AFK-ответы"),
+                    ),
+                    (
+                        &mut self.settings.telegram_notify_status,
+                        strings.pick("Status changes", "Durum değişiklikleri", "Смена статуса"),
+                    ),
+                ] {
+                    if ui.checkbox(value, label).changed() {
+                        changed = true;
+                    }
+                }
+                if ui
+                    .button(strings.pick(
+                        "Send test message",
+                        "Test mesajı gönder",
+                        "Отправить тест",
+                    ))
+                    .clicked()
+                {
+                    self.run_action(Action::TelegramTest, ui.ctx());
+                }
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Commands: /start /stop /restart /list /add /remove /guard /help",
+                        "Komutlar: /start /stop /restart /list /add /remove /guard /help",
+                        "Команды: /start /stop /restart /list /add /remove /guard /help",
+                    ))
+                    .size(9.5)
+                    .color(muted(ui)),
+                );
+            },
+        );
+
+        section(
+            ui,
+            "bot_discord",
+            Icon::Send,
+            strings.pick("Discord webhook", "Discord webhook", "Discord вебхук"),
+            true,
+            |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.discord_webhook_url)
+                            .hint_text("https://discord.com/api/webhooks/...")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                for (value, label) in [
+                    (
+                        &mut self.settings.discord_notify_cards,
+                        strings.pick("Card drops", "Kart düşmeleri", "Выпадение карт"),
+                    ),
+                    (
+                        &mut self.settings.discord_notify_errors,
+                        strings.pick("Errors", "Hatalar", "Ошибки"),
+                    ),
+                    (
+                        &mut self.settings.discord_notify_status,
+                        strings.pick("Status changes", "Durum değişiklikleri", "Смена статуса"),
+                    ),
+                ] {
+                    if ui.checkbox(value, label).changed() {
+                        changed = true;
+                    }
+                }
+            },
+        );
+
+        section(
+            ui,
+            "bot_templates",
+            Icon::Wrench,
+            strings.pick(
+                "Notification templates",
+                "Bildirim şablonları",
+                "Шаблоны уведомлений",
+            ),
+            false,
+            |ui| {
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Placeholders: {account} {game} {card} {price} {total_profit}",
+                        "Yer tutucular: {account} {game} {card} {price} {total_profit}",
+                        "Плейсхолдеры: {account} {game} {card} {price} {total_profit}",
+                    ))
+                    .size(10.0)
+                    .color(muted(ui)),
+                );
+                ui.label(RichText::new("Telegram").size(11.0).strong());
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.settings.telegram_card_template)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.label(RichText::new("Discord").size(11.0).strong());
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.settings.discord_card_template)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .button(strings.pick(
+                        "Reset to defaults",
+                        "Varsayılana dön",
+                        "Сбросить по умолчанию",
+                    ))
+                    .clicked()
+                {
+                    self.settings.telegram_card_template =
+                        supbooster_core::data::default_telegram_card_template();
+                    self.settings.discord_card_template =
+                        supbooster_core::data::default_discord_card_template();
+                    changed = true;
+                }
+            },
+        );
 
         if changed {
             self.mark_dirty();
@@ -3990,6 +6567,437 @@ impl App {
 
         section(
             ui,
+            "afk_automation",
+            Icon::Send,
+            strings.pick(
+                "AFK auto-reply & scheduler",
+                "AFK otomatik yanıt & zamanlayıcı",
+                "AFK-ответы и расписание",
+            ),
+            false,
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.afk_auto_reply,
+                        strings.pick(
+                            "AFK auto-reply",
+                            "AFK otomatik yanıt",
+                            "AFK-автоответ",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if self.settings.afk_auto_reply {
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.settings.afk_reply_message)
+                                .hint_text(strings.pick(
+                                    "AFK reply message",
+                                    "AFK yanıt mesajı",
+                                    "Сообщение AFK",
+                                ))
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Cooldown (min):",
+                                "Bekleme (dk):",
+                                "Задержка (мин):",
+                            ))
+                            .size(10.5),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.afk_cooldown_mins)
+                                    .range(0..=120),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.settings.scheduled_consolidate_enabled,
+                            strings.pick(
+                                "Scheduled consolidate",
+                                "Zamanlı toplama",
+                                "Сбор по расписанию",
+                            ),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if self.settings.scheduled_consolidate_enabled {
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.scheduled_consolidate_hour)
+                                .range(0..=23)
+                                .suffix(":00"),
+                        );
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.settings.scheduled_autosell_enabled,
+                            strings.pick(
+                                "Scheduled auto-sell",
+                                "Zamanlı otomatik satış",
+                                "Автопродажа по расписанию",
+                            ),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if self.settings.scheduled_autosell_enabled {
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.scheduled_autosell_hour)
+                                .range(0..=23)
+                                .suffix(":00"),
+                        );
+                    }
+                });
+            },
+        );
+
+        section(
+            ui,
+            "auto_sell_rules",
+            Icon::Coin,
+            strings.pick(
+                "Auto-sell rules",
+                "Otomatik satış kuralları",
+                "Правила автопродажи",
+            ),
+            false,
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_sell_enabled,
+                        strings.pick(
+                            "Enable smart auto-sell",
+                            "Akıllı otomatik satışı etkinleştir",
+                            "Включить умную автопродажу",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if self.settings.auto_sell_enabled {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Min price ($):",
+                                "Min fiyat ($):",
+                                "Мин. цена ($):",
+                            ))
+                            .size(10.5),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.auto_sell_threshold)
+                                    .range(0.0..=1000.0)
+                                    .speed(0.01)
+                                    .max_decimals(2),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Daily limit:",
+                                "Günlük limit:",
+                                "Дневной лимит:",
+                            ))
+                            .size(10.5),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.auto_sell_daily_limit)
+                                    .range(0..=1000),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    for (value, label) in [
+                        (
+                            &mut self.settings.auto_sell_cards_only,
+                            strings.pick(
+                                "Cards only",
+                                "Sadece kartlar",
+                                "Только карты",
+                            ),
+                        ),
+                        (
+                            &mut self.settings.auto_sell_duplicates_only,
+                            strings.pick(
+                                "Duplicates only",
+                                "Sadece kopyalar",
+                                "Только дубли",
+                            ),
+                        ),
+                    ] {
+                        if ui.checkbox(value, label).changed() {
+                            changed = true;
+                        }
+                    }
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "Game name filter (comma separated, empty = all)",
+                            "Oyun adı filtresi (virgülle, boş = tümü)",
+                            "Фильтр игр (через запятую)",
+                        ))
+                        .size(10.5)
+                        .color(muted(ui)),
+                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(
+                                &mut self.settings.auto_sell_game_filter,
+                            )
+                            .hint_text("Counter-Strike 2, Dota 2")
+                            .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Listing strategy:",
+                                "İlan stratejisi:",
+                                "Стратегия лота:",
+                            ))
+                            .size(10.5),
+                        );
+                        let strategy_label = |value: SellStrategy| -> &str {
+                            match value {
+                                SellStrategy::Undercut => {
+                                    strings.pick("Undercut", "Altına kır", "Ниже рынка")
+                                }
+                                SellStrategy::QuickSell => {
+                                    strings.pick("Quick sell", "Hızlı sat", "Быстро")
+                                }
+                                SellStrategy::MarketPrice => {
+                                    strings.pick("Market price", "Pazar fiyatı", "Цена рынка")
+                                }
+                                SellStrategy::CustomOffset => {
+                                    strings.pick("Custom offset", "Özel ofset", "Свой отступ")
+                                }
+                                SellStrategy::HighestBuyOrder => {
+                                    strings.pick("Highest buy order", "En yüksek alım", "Лучший ордер")
+                                }
+                            }
+                        };
+                        egui::ComboBox::from_id_salt("settings_sell_strategy")
+                            .width(150.0)
+                            .selected_text(strategy_label(self.settings.sell_strategy))
+                            .show_ui(ui, |ui| {
+                                for option in [
+                                    SellStrategy::Undercut,
+                                    SellStrategy::QuickSell,
+                                    SellStrategy::MarketPrice,
+                                    SellStrategy::CustomOffset,
+                                    SellStrategy::HighestBuyOrder,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.sell_strategy,
+                                            option,
+                                            strategy_label(option),
+                                        )
+                                        .clicked()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if self.settings.sell_strategy == SellStrategy::CustomOffset {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.settings.sell_custom_offset)
+                                        .range(-95.0..=95.0)
+                                        .speed(0.5)
+                                        .suffix(" %"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+            },
+        );
+
+        section(
+            ui,
+            "automation_sync",
+            Icon::Globe,
+            strings.pick(
+                "Automation & sync",
+                "Otomasyon & senkron",
+                "Автоматизация и синхронизация",
+            ),
+            false,
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_claim_free_games,
+                        strings.pick(
+                            "Auto-claim free games",
+                            "Ücretsiz oyunları otomatik al",
+                            "Авто-получение бесплатных игр",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if self.settings.auto_claim_free_games {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Interval (min):",
+                                "Aralık (dk):",
+                                "Интервал (мин):",
+                            ))
+                            .size(10.5),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.auto_claim_interval_mins)
+                                    .range(30..=1440),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+                for (value, label) in [
+                    (
+                        &mut self.settings.account_health_check_enabled,
+                        strings.pick(
+                            "Account health checks",
+                            "Hesap sağlık denetimi",
+                            "Проверка здоровья",
+                        ),
+                    ),
+                    (
+                        &mut self.settings.auto_switch_drops,
+                        strings.pick(
+                            "Auto-switch drops",
+                            "Otomatik drop geçişi",
+                            "Авто-переключение дропов",
+                        ),
+                    ),
+                    (
+                        &mut self.settings.auto_send_drops_to_main,
+                        strings.pick(
+                            "Auto-send drops to main",
+                            "Drop'ları ana hesaba gönder",
+                            "Дропы на основной",
+                        ),
+                    ),
+                ] {
+                    if ui.checkbox(value, label).changed() {
+                        changed = true;
+                    }
+                }
+                ui.label(
+                    RichText::new("Steam Web API key")
+                        .size(10.5)
+                        .color(muted(ui)),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.steam_web_api_key)
+                            .password(true)
+                            .hint_text("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            },
+        );
+
+        section(
+            ui,
+            "data_export",
+            Icon::Store,
+            strings.pick("Data export", "Veri dışa aktarımı", "Экспорт данных"),
+            false,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(strings.pick(
+                            "Card drops CSV",
+                            "Kart düşüşleri CSV",
+                            "CSV дропов",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::ExportCardDropsCsv);
+                    }
+                    if ui
+                        .button(strings.pick(
+                            "Accounts CSV",
+                            "Hesaplar CSV",
+                            "CSV аккаунтов",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::ExportAccountsCsv);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(strings.pick(
+                            "Export config",
+                            "Config dışa aktar",
+                            "Экспорт конфига",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::Export);
+                    }
+                    if ui
+                        .button(strings.pick(
+                            "Import config",
+                            "Config içe aktar",
+                            "Импорт конфига",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(Action::Import);
+                    }
+                });
+            },
+        );
+
+        section(
+            ui,
             "diagnostics_settings",
             Icon::Wrench,
             strings.pick("Diagnostics", "Tanılama", "Диагностика"),
@@ -4245,6 +7253,9 @@ impl eframe::App for App {
                             Tab::Drops => self.drops_tab(ui, &strings),
                             Tab::Inventory => self.inventory_tab(ui, &strings),
                             Tab::Trade => self.trade_tab(ui, &strings),
+                            Tab::Accounts => self.accounts_tab(ui, &strings),
+                            Tab::Logs => self.logs_tab(ui, &strings),
+                            Tab::Bot => self.bot_tab(ui, &strings),
                             Tab::Settings => self.settings_tab(ui, &strings),
                         }
                         ui.add_space(24.0);
@@ -4544,6 +7555,61 @@ fn section(
             }
         });
     ui.add_space(8.0);
+}
+
+fn stat_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon_kind: Icon,
+    value: &str,
+    label: &str,
+    color: Color32,
+) {
+    egui::Frame::none()
+        .fill(theme::card_fill(ui.ctx()))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 70),
+        ))
+        .rounding(10.0)
+        .inner_margin(egui::Margin::symmetric(9.0, 7.0))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 18.0).max(48.0));
+            ui.vertical(|ui| {
+                icons::icon(ui, icon_kind, 13.0, color);
+                ui.label(RichText::new(value).size(17.0).strong().color(color));
+                ui.label(RichText::new(label).size(8.5).color(muted(ui)));
+            });
+        });
+}
+
+fn guess_log_level(line: &str) -> &'static str {
+    let lower = line.to_lowercase();
+    if lower.contains("error") || lower.contains("hata") || lower.contains("ошибка") {
+        "ERROR"
+    } else if lower.contains("warn") || lower.contains("uyar") || lower.contains("предупр") {
+        "WARN"
+    } else if lower.contains("success")
+        || lower.contains("başar")
+        || lower.contains("успех")
+        || lower.contains("✓")
+    {
+        "SUCCESS"
+    } else {
+        "INFO"
+    }
+}
+
+fn log_level_color(ui: &egui::Ui, level: &str) -> Color32 {
+    if level.eq_ignore_ascii_case("ERROR") {
+        theme::danger(ui)
+    } else if level.eq_ignore_ascii_case("WARN") {
+        theme::warning(ui)
+    } else if level.eq_ignore_ascii_case("SUCCESS") {
+        theme::success(ui)
+    } else {
+        muted(ui)
+    }
 }
 
 fn account_card(ui: &mut egui::Ui, account: &crate::AccountRow, strings: &Strings) -> bool {

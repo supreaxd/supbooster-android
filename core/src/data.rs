@@ -765,11 +765,11 @@ fn default_auto_sell_daily_limit() -> u32 {
     50
 }
 
-fn default_telegram_card_template() -> String {
+pub fn default_telegram_card_template() -> String {
     "🃏 Card Drop!\nAccount: {account}\nGame: {game}\nCard: {card}\nPrice: {price}\nTotal Profit: {total_profit}".to_string()
 }
 
-fn default_discord_card_template() -> String {
+pub fn default_discord_card_template() -> String {
     "🃏 **{account}** dropped **{card}** in *{game}* ({price}) · Profit: {total_profit}".to_string()
 }
 

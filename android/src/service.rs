@@ -265,9 +265,10 @@ pub fn send_telegram_test() {
 
 /// Returns the newest log lines as `(level, message)` pairs.
 pub fn log_lines(limit: usize) -> Vec<(String, String)> {
-    let mut logs = logger::get_logs();
+    let logs = logger::get_logs();
     let start = logs.len().saturating_sub(limit);
-    logs.drain(..start)
+    logs[start..]
+        .iter()
         .map(|entry| {
             (
                 entry.level.badge().to_string(),
@@ -426,6 +427,14 @@ pub struct AccountView {
     pub trade_banned: bool,
     pub limited_account: bool,
     pub health_last_checked: Option<String>,
+    pub avatar_url: Option<String>,
+    pub persona_name: Option<String>,
+    pub total_cards_earned: u64,
+    pub total_items_sold: u64,
+    pub total_gross_earned: f64,
+    pub total_net_earned: f64,
+    pub has_2fa: bool,
+    pub has_identity_secret: bool,
 }
 
 /// Returns a snapshot for the NativeActivity dashboard. The UI and the worker
@@ -456,6 +465,23 @@ pub fn account_views() -> Vec<AccountView> {
                 trade_banned: account.trade_banned,
                 limited_account: account.limited_account,
                 health_last_checked: account.health_last_checked.clone(),
+                avatar_url: account.avatar_url.clone(),
+                persona_name: account.persona_name.clone(),
+                total_cards_earned: account.total_cards_earned,
+                total_items_sold: account.total_items_sold,
+                total_gross_earned: account.total_gross_earned,
+                total_net_earned: account.total_net_earned,
+                has_2fa: account.shared_secret.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    || account
+                        .refresh_token
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false),
+                has_identity_secret: account
+                    .identity_secret
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false),
             }
         })
         .collect()
@@ -514,6 +540,30 @@ pub fn account_detail(id: u64) -> Option<crate::AccountDetail> {
         trade_banned: account.trade_banned,
         limited_account: account.limited_account,
         health_last_checked: account.health_last_checked.clone(),
+        refresh_token_present: account
+            .refresh_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false),
+        identity_secret_present: account
+            .identity_secret
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false),
+        shared_secret_present: account
+            .shared_secret
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false),
+        afk_reply_custom: account.afk_reply_custom.clone().unwrap_or_default(),
+        shared_secret: account.shared_secret.clone().unwrap_or_default(),
+        identity_secret: account.identity_secret.clone().unwrap_or_default(),
+        persona_name: account.persona_name.clone().unwrap_or_default(),
+        avatar_url: account.avatar_url.clone(),
+        total_cards_earned: account.total_cards_earned,
+        total_items_sold: account.total_items_sold,
+        total_gross_earned: account.total_gross_earned,
+        total_net_earned: account.total_net_earned,
     })
 }
 
@@ -1229,3 +1279,618 @@ pub fn sell_duplicate_cards(id: u64) -> Result<usize, String> {
 pub fn price_history(market_hash_name: &str) -> Option<(Vec<f64>, Option<f64>)> {
     supbooster_core::inventory::get_price_history_stats(market_hash_name)
 }
+
+// ---------------------------------------------------------------------------
+// Desktop-parity actions: trade consolidation, gifts, repricing, auto-sell,
+// free games and CSV exports.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct TradeResultView {
+    pub source: String,
+    pub target: String,
+    pub item_count: usize,
+    pub status: String,
+    pub message: String,
+}
+
+static TRADE_RESULTS: OnceLock<Mutex<Vec<TradeResultView>>> = OnceLock::new();
+static TRADE_BUSY: AtomicBool = AtomicBool::new(false);
+static ACTION_MESSAGE: OnceLock<Mutex<String>> = OnceLock::new();
+static BUSY_FREE_GAMES: AtomicBool = AtomicBool::new(false);
+static BUSY_GIFTS: AtomicBool = AtomicBool::new(false);
+static BUSY_REPRICE: AtomicBool = AtomicBool::new(false);
+static BUSY_AUTOSELL: AtomicBool = AtomicBool::new(false);
+static BUSY_FRIEND: AtomicBool = AtomicBool::new(false);
+static BUSY_DISCOVERY: AtomicBool = AtomicBool::new(false);
+static TRADE_URL_RESULT: OnceLock<Mutex<Option<(bool, String)>>> = OnceLock::new();
+
+fn trade_url_cell() -> &'static Mutex<Option<(bool, String)>> {
+    TRADE_URL_RESULT.get_or_init(|| Mutex::new(None))
+}
+
+/// Resolves the account's trade URL from its QR web session in the background.
+pub fn request_trade_url(id: u64) {
+    let (_, token, proxy, _) = match account_web_session(id) {
+        Ok(values) => values,
+        Err(error) => {
+            set_action_message(error);
+            return;
+        }
+    };
+    if let Ok(mut cell) = trade_url_cell().lock() {
+        *cell = None;
+    }
+    set_action_message("Fetching trade URL...");
+    steam::get_runtime().spawn(async move {
+        let result = supbooster_core::inventory::fetch_account_trade_url(token, proxy).await;
+        if let Ok(mut cell) = trade_url_cell().lock() {
+            *cell = Some(match result {
+                Ok(url) => (true, url),
+                Err(error) => (false, error),
+            });
+        }
+    });
+}
+
+pub fn take_trade_url_result() -> Option<(bool, String)> {
+    trade_url_cell()
+        .lock()
+        .ok()
+        .and_then(|mut cell| cell.take())
+}
+
+/// Clears the per-account earnings counters (Inventory value is untouched).
+pub fn reset_account_stats() {
+    if let Ok(list) = accounts().lock() {
+        for arc in list.iter() {
+            if let Ok(mut live) = arc.lock() {
+                live.total_cards_earned = 0;
+                live.total_items_sold = 0;
+                live.total_gross_earned = 0.0;
+                live.total_net_earned = 0.0;
+                let snapshot = live.clone();
+                drop(live);
+                let _ = persist_account(snapshot);
+            }
+        }
+    }
+    set_action_message("Account statistics reset.".to_string());
+}
+
+fn trade_results_cell() -> &'static Mutex<Vec<TradeResultView>> {
+    TRADE_RESULTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn action_message_cell() -> &'static Mutex<String> {
+    ACTION_MESSAGE.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn set_action_message(message: impl Into<String>) {
+    if let Ok(mut cell) = action_message_cell().lock() {
+        *cell = message.into();
+    }
+}
+
+pub fn action_message() -> String {
+    action_message_cell()
+        .lock()
+        .map(|cell| cell.clone())
+        .unwrap_or_default()
+}
+
+pub fn trade_results() -> (Vec<TradeResultView>, bool) {
+    let results = trade_results_cell()
+        .lock()
+        .map(|cell| cell.clone())
+        .unwrap_or_default();
+    (results, TRADE_BUSY.load(Ordering::SeqCst))
+}
+
+pub fn trade_busy() -> bool {
+    TRADE_BUSY.load(Ordering::SeqCst)
+}
+
+/// Saves the optional shared/identity secrets and the custom AFK reply.
+pub fn save_account_credentials(
+    id: u64,
+    shared_secret: Option<String>,
+    identity_secret: Option<String>,
+    afk_reply: String,
+) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let snapshot = {
+        let mut live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        live.shared_secret = shared_secret.filter(|value| !value.trim().is_empty());
+        live.identity_secret = identity_secret.filter(|value| !value.trim().is_empty());
+        live.afk_reply_custom = if afk_reply.trim().is_empty() {
+            None
+        } else {
+            Some(afk_reply.trim().to_string())
+        };
+        live.clone()
+    };
+    persist_account(snapshot)?;
+    Ok(())
+}
+
+struct TradeSource {
+    username: String,
+    steam_id: u64,
+    token: Option<String>,
+    proxy: Option<String>,
+    identity: Option<String>,
+}
+
+/// Consolidates every tradable item of the selected source accounts into the
+/// target (main) account, honouring lock/whitelist rules and chunk size.
+pub fn run_consolidate(
+    target_id: u64,
+    source_ids: Vec<u64>,
+    cards_only: bool,
+) -> Result<(), String> {
+    if TRADE_BUSY.swap(true, Ordering::SeqCst) {
+        return Err("A trade batch is already running.".to_string());
+    }
+    let settings = ui_settings();
+    let target = match account_arc(target_id) {
+        Some(account) => account,
+        None => {
+            TRADE_BUSY.store(false, Ordering::SeqCst);
+            return Err("Target account not found.".to_string());
+        }
+    };
+    let (target_user, target_sid, _target_proxy) = {
+        let live = target
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        (
+            live.username.clone(),
+            live.steam_id,
+            live.proxy.clone(),
+        )
+    };
+    if target_sid == 0 {
+        TRADE_BUSY.store(false, Ordering::SeqCst);
+        return Err("The target account is not connected yet (no SteamID).".to_string());
+    }
+
+    let mut sources = Vec::new();
+    for id in source_ids {
+        if id == target_id {
+            continue;
+        }
+        if let Some(arc) = account_arc(id) {
+            if let Ok(live) = arc.lock() {
+                if live.steam_id == 0 {
+                    continue;
+                }
+                sources.push(TradeSource {
+                    username: live.username.clone(),
+                    steam_id: live.steam_id,
+                    token: live.refresh_token.clone(),
+                    proxy: live.proxy.clone(),
+                    identity: live.identity_secret.clone(),
+                });
+            }
+        }
+    }
+    if sources.is_empty() {
+        TRADE_BUSY.store(false, Ordering::SeqCst);
+        return Err("No source accounts selected.".to_string());
+    }
+
+    if let Ok(mut results) = trade_results_cell().lock() {
+        results.clear();
+    }
+    set_action_message("Creating trade offers...");
+
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::data::TradeHistoryEntry;
+        use supbooster_core::inventory::{
+            execute_consolidate_trade_chunked, fetch_detailed_inventory,
+            get_cached_detailed_inventory, invalidate_inventory_cache,
+            set_cached_detailed_inventory, TradeOfferStatus,
+        };
+        use supbooster_core::trade_rules::is_item_allowed_for_trade;
+
+        let mut collected: Vec<TradeResultView> = Vec::new();
+        let mut total_items = 0usize;
+        for source in sources {
+            let mut items = get_cached_detailed_inventory(source.steam_id);
+            if items.is_empty() {
+                items = fetch_detailed_inventory(source.steam_id, source.proxy.clone()).await;
+                if !items.is_empty() {
+                    set_cached_detailed_inventory(source.steam_id, items.clone());
+                }
+            }
+            let chosen: Vec<_> = items
+                .into_iter()
+                .filter(|item| {
+                    item.tradable
+                        && (!cards_only || item.app_id == 753)
+                        && is_item_allowed_for_trade(item, &settings)
+                })
+                .collect();
+            if chosen.is_empty() {
+                continue;
+            }
+            total_items += chosen.len();
+            let chunked = execute_consolidate_trade_chunked(
+                source.username.clone(),
+                target_user.clone(),
+                target_sid,
+                None,
+                chosen,
+                source.token,
+                source.proxy,
+                source.identity,
+                settings.trade_chunk_size,
+                Some(&settings),
+            )
+            .await;
+            for result in chunked.results {
+                let status = match result.status {
+                    TradeOfferStatus::Sent => "Sent",
+                    TradeOfferStatus::PendingConfirmation => "Pending",
+                    TradeOfferStatus::Error => "Error",
+                }
+                .to_string();
+                supbooster_core::data::record_trade_history(TradeHistoryEntry {
+                    timestamp: chrono::Local::now()
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
+                    source_username: result.source_username.clone(),
+                    target_username: result.target_username.clone(),
+                    item_count: result.item_count,
+                    status: status.clone(),
+                    message: result.message.clone(),
+                });
+                collected.push(TradeResultView {
+                    source: result.source_username,
+                    target: result.target_username,
+                    item_count: result.item_count,
+                    status,
+                    message: result.message,
+                });
+            }
+            invalidate_inventory_cache(source.steam_id);
+        }
+        if let Ok(mut results) = trade_results_cell().lock() {
+            *results = collected.clone();
+        }
+        let errors = collected.iter().filter(|r| r.status == "Error").count();
+        if collected.is_empty() {
+            set_action_message("No tradable items matched the current rules.".to_string());
+        } else if errors > 0 {
+            set_action_message(format!(
+                "Trade batch finished: {} offer(s), {errors} error(s).",
+                collected.len()
+            ));
+        } else {
+            set_action_message(format!(
+                "Trade batch finished: {} offer(s), {total_items} item(s).",
+                collected.len()
+            ));
+        }
+        TRADE_BUSY.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Accepts all incoming gift trade offers for one account.
+pub fn accept_gifts(id: u64) -> Result<(), String> {
+    if BUSY_GIFTS.swap(true, Ordering::SeqCst) {
+        return Err("Gift acceptance is already running.".to_string());
+    }
+    let (steam_id, token, proxy, _) = match account_web_session(id) {
+        Ok(values) => values,
+        Err(error) => {
+            BUSY_GIFTS.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    let username = account_arc(id)
+        .and_then(|arc| arc.lock().ok().map(|live| live.username.clone()))
+        .unwrap_or_default();
+    let api_key = ui_settings().steam_web_api_key;
+    set_action_message("Accepting gift offers...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::inventory::{fetch_and_accept_gift_offers, invalidate_inventory_cache};
+        let key = if api_key.trim().is_empty() {
+            None
+        } else {
+            Some(api_key)
+        };
+        match fetch_and_accept_gift_offers(&username, Some(token), proxy, key).await {
+            Ok((accepted, total)) => {
+                invalidate_inventory_cache(steam_id);
+                set_action_message(format!("Gifts accepted: {accepted}/{total}."));
+            }
+            Err(error) => set_action_message(format!("Gift acceptance failed: {error}")),
+        }
+        BUSY_GIFTS.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Makes every alt account friends with the target main account.
+pub fn friend_alts(target_id: u64) -> Result<(), String> {
+    if BUSY_FRIEND.swap(true, Ordering::SeqCst) {
+        return Err("Friend requests are already running.".to_string());
+    }
+    let main = match account_arc(target_id) {
+        Some(account) => account,
+        None => {
+            BUSY_FRIEND.store(false, Ordering::SeqCst);
+            return Err("Main account not found.".to_string());
+        }
+    };
+    let (main_user, main_sid, main_token, main_proxy) = {
+        let live = main
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        (
+            live.username.clone(),
+            live.steam_id,
+            live.refresh_token.clone(),
+            live.proxy.clone(),
+        )
+    };
+    let mut alts = Vec::new();
+    if let Ok(list) = accounts().lock() {
+        for arc in list.iter() {
+            if let Ok(live) = arc.lock() {
+                if live.id == target_id || live.steam_id == 0 {
+                    continue;
+                }
+                alts.push((
+                    live.username.clone(),
+                    live.steam_id,
+                    live.refresh_token.clone(),
+                    live.proxy.clone(),
+                ));
+            }
+        }
+    }
+    if alts.is_empty() {
+        BUSY_FRIEND.store(false, Ordering::SeqCst);
+        return Err("No alt accounts available.".to_string());
+    }
+    set_action_message("Sending friend requests...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::inventory::auto_friend_alts_and_main;
+        match auto_friend_alts_and_main(
+            main_sid,
+            main_user,
+            main_token,
+            main_proxy,
+            alts,
+        )
+        .await
+        {
+            Ok((added, total)) => {
+                set_action_message(format!("Friend requests: {added}/{total} succeeded."))
+            }
+            Err(error) => set_action_message(format!("Friend requests failed: {error}")),
+        }
+        BUSY_FRIEND.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Re-lists every active market listing that is undercut by the lowest price.
+pub fn reprice_listings(id: u64) -> Result<(), String> {
+    if BUSY_REPRICE.swap(true, Ordering::SeqCst) {
+        return Err("Repricing is already running.".to_string());
+    }
+    let (steam_id, token, proxy, _) = match account_web_session(id) {
+        Ok(values) => values,
+        Err(error) => {
+            BUSY_REPRICE.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    let settings = ui_settings();
+    set_action_message("Repricing undercut listings...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::inventory::auto_reprice_undercut_listings;
+        match auto_reprice_undercut_listings(Some(token), steam_id, proxy, &settings).await {
+            Ok((scanned, repriced)) => set_action_message(format!(
+                "Repriced {repriced} of {scanned} listing(s)."
+            )),
+            Err(error) => set_action_message(format!("Repricing failed: {error}")),
+        }
+        BUSY_REPRICE.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Sells the explicitly selected asset IDs with the chosen strategy.
+pub fn sell_selected(
+    id: u64,
+    asset_ids: Vec<String>,
+    strategy: supbooster_core::data::SellStrategy,
+    custom_offset: f64,
+) -> Result<(), String> {
+    if BUSY_AUTOSELL.swap(true, Ordering::SeqCst) {
+        return Err("A sell operation is already running.".to_string());
+    }
+    let (steam_id, token, proxy, identity) = match account_web_session(id) {
+        Ok(values) => values,
+        Err(error) => {
+            BUSY_AUTOSELL.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    let items: Vec<_> = supbooster_core::inventory::get_cached_detailed_inventory(steam_id)
+        .into_iter()
+        .filter(|item| asset_ids.iter().any(|asset| asset == &item.asset_id))
+        .collect();
+    if items.is_empty() {
+        BUSY_AUTOSELL.store(false, Ordering::SeqCst);
+        return Err("No cached items matched the selection. Refresh the inventory first.".to_string());
+    }
+    set_action_message("Listing selected items...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::inventory::{execute_bulk_sell, invalidate_inventory_cache};
+        let result = execute_bulk_sell(
+            &items,
+            strategy,
+            custom_offset,
+            Some(token),
+            steam_id,
+            proxy,
+            identity,
+        )
+        .await;
+        if result.total_sold > 0 {
+            set_action_message(format!(
+                "Sold {} item(s): ${:.2} gross / ${:.2} net.",
+                result.total_sold, result.total_gross, result.total_net
+            ));
+        } else if let Some(error) = result.error_message {
+            set_action_message(format!("Sell failed: {error}"));
+        } else {
+            set_action_message("No items were sold.".to_string());
+        }
+        invalidate_inventory_cache(steam_id);
+        BUSY_AUTOSELL.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Runs the smart auto-sell pass for one account using the saved rules.
+pub fn smart_auto_sell(id: u64) -> Result<(), String> {    if BUSY_AUTOSELL.swap(true, Ordering::SeqCst) {
+        return Err("Auto-sell is already running.".to_string());
+    }
+    let (steam_id, token, proxy, identity) = match account_web_session(id) {
+        Ok(values) => values,
+        Err(error) => {
+            BUSY_AUTOSELL.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    let settings = ui_settings();
+    set_action_message("Smart auto-sell running...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::inventory::run_smart_auto_sell_for_account;
+        let result = run_smart_auto_sell_for_account(
+            Some(token),
+            steam_id,
+            proxy,
+            identity,
+            &settings,
+        )
+        .await;
+        if result.total_sold > 0 {
+            set_action_message(format!(
+                "Auto-sold {} item(s), ${:.2} net.",
+                result.total_sold, result.total_net
+            ));
+        } else if let Some(error) = result.error_message {
+            set_action_message(format!("Auto-sell: {error}"));
+        } else {
+            set_action_message("Auto-sell finished: no matching items.".to_string());
+        }
+        BUSY_AUTOSELL.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+/// Scans and claims all currently free Steam games on every connected account.
+pub fn claim_free_games() {
+    if BUSY_FREE_GAMES.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set_action_message("Scanning free games...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::free_games::find_all_claimable_free_games;
+        let scan = find_all_claimable_free_games().await;
+        let appids = scan.all_appids();
+        let total = appids.len();
+        let sent = steam::claim_free_games_all_active(appids);
+        set_action_message(format!(
+            "Free games: {total} found, claim request sent to {sent} account(s)."
+        ));
+        BUSY_FREE_GAMES.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Completes the Steam Discovery Queue for one account.
+pub fn complete_discovery(id: u64) -> Result<(), String> {
+    if BUSY_DISCOVERY.swap(true, Ordering::SeqCst) {
+        return Err("Discovery queue is already running.".to_string());
+    }
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let (username, token, proxy) = {
+        let live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        (
+            live.username.clone(),
+            live.refresh_token.clone(),
+            live.proxy.clone(),
+        )
+    };
+    set_action_message("Completing discovery queue...");
+    steam::get_runtime().spawn(async move {
+        use supbooster_core::free_games::complete_discovery_queue;
+        match complete_discovery_queue(&username, token.as_deref(), proxy.as_deref()).await {
+            Ok(count) => set_action_message(format!("Discovery queue: {count} page(s) cleared.")),
+            Err(error) => set_action_message(format!("Discovery queue failed: {error}")),
+        }
+        BUSY_DISCOVERY.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+pub fn trade_history() -> Vec<supbooster_core::data::TradeHistoryEntry> {
+    supbooster_core::data::get_trade_history()
+}
+
+pub fn clear_trade_history() {
+    supbooster_core::data::clear_trade_history();
+}
+
+/// CSV of the recent card drops for the Logs/Data export section.
+pub fn card_drops_csv() -> String {
+    let mut out = String::from("timestamp,username,game,card,price\n");
+    for drop in supbooster_core::inventory::get_recent_card_drops() {
+        out.push_str(&format!(
+            "\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"\n",
+            drop.timestamp.replace('"', "'"),
+            drop.username.replace('"', "'"),
+            drop.game_name.replace('"', "'"),
+            drop.card_name.replace('"', "'"),
+            drop.market_price.replace('"', "'"),
+        ));
+    }
+    out
+}
+
+/// CSV of every account with hours and earnings.
+pub fn accounts_csv() -> String {
+    let mut out =
+        String::from("username,steam_id,hours_boosted,status,items_sold,gross_usd,net_usd\n");
+    if let Ok(list) = accounts().lock() {
+        for arc in list.iter() {
+            if let Ok(live) = arc.lock() {
+                out.push_str(&format!(
+                    "\"{}\",{},{:.2},\"{}\",{},{:.2},{:.2}\n",
+                    live.username.replace('"', "'"),
+                    live.steam_id,
+                    live.hours_boosted,
+                    status_label(&live.status).replace('"', "'"),
+                    live.total_items_sold,
+                    live.total_gross_earned,
+                    live.total_net_earned,
+                ));
+            }
+        }
+    }
+    out
+}
+

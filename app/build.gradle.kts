@@ -1,4 +1,4 @@
-import java.io.FileInputStream
+﻿import java.io.FileInputStream
 import java.util.Properties
 
 plugins {
@@ -48,8 +48,8 @@ android {
         applicationId = "com.supreaxd.supbooster"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10503
-        versionName = "1.5.3"
+        versionCode = 10504
+        versionName = "1.5.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

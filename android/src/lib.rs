@@ -86,6 +86,60 @@ impl ServiceController {
         self.call("exportConfig")
     }
 
+    /// Opens a SAF save dialog with generated text (CSV / log export).
+    fn export_text(&self, filename: &str, content: &str) -> Result<(), String> {
+        use jni::objects::{JClass, JObject, JValue};
+        use jni::JavaVM;
+
+        let vm = unsafe { JavaVM::from_raw(self.app.vm_as_ptr() as *mut jni::sys::JavaVM) }
+            .map_err(|error| format!("JavaVM: {error}"))?;
+        let mut env = vm
+            .attach_current_thread()
+            .map_err(|error| format!("JNIEnv: {error}"))?;
+        let activity =
+            unsafe { JObject::from_raw(self.app.activity_as_ptr() as jni::sys::jobject) };
+        let loader = env
+            .call_method(
+                &activity,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| format!("getClassLoader: {error}"))?;
+        let class_name = env
+            .new_string("com.supreaxd.supbooster.MainActivity")
+            .map_err(|error| format!("class name: {error}"))?;
+        let class = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[(&class_name).into()],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| format!("loadClass: {error}"))?;
+        let class = JClass::from(class);
+        let j_filename = env
+            .new_string(filename)
+            .map_err(|error| format!("filename: {error}"))?;
+        let j_content = env
+            .new_string(content)
+            .map_err(|error| format!("content: {error}"))?;
+        env.call_static_method(
+            &class,
+            "exportText",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(&activity),
+                JValue::Object(&j_filename),
+                JValue::Object(&j_content),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("exportText: {error}"))
+    }
+
     /// `Some(true)` means Android still restricts the app in the background.
     pub(crate) fn battery_optimized(&self) -> Option<bool> {
         use jni::objects::{JClass, JObject};
@@ -157,6 +211,10 @@ impl ServiceController {
         Err("Android only".to_string())
     }
 
+    fn export_text(&self, _filename: &str, _content: &str) -> Result<(), String> {
+        Err("Android only".to_string())
+    }
+
     pub(crate) fn battery_optimized(&self) -> Option<bool> {
         None
     }
@@ -177,6 +235,14 @@ pub(crate) struct AccountRow {
     pub trade_banned: bool,
     pub limited_account: bool,
     pub health_last_checked: Option<String>,
+    pub avatar_url: Option<String>,
+    pub persona_name: Option<String>,
+    pub total_cards_earned: u64,
+    pub total_items_sold: u64,
+    pub total_gross_earned: f64,
+    pub total_net_earned: f64,
+    pub has_2fa: bool,
+    pub has_identity_secret: bool,
 }
 
 /// Everything the account detail page needs. The editable fields are copied
@@ -201,6 +267,18 @@ pub(crate) struct AccountDetail {
     pub trade_banned: bool,
     pub limited_account: bool,
     pub health_last_checked: Option<String>,
+    pub refresh_token_present: bool,
+    pub identity_secret_present: bool,
+    pub shared_secret_present: bool,
+    pub afk_reply_custom: String,
+    pub shared_secret: String,
+    pub identity_secret: String,
+    pub persona_name: String,
+    pub avatar_url: Option<String>,
+    pub total_cards_earned: u64,
+    pub total_items_sold: u64,
+    pub total_gross_earned: f64,
+    pub total_net_earned: f64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -215,6 +293,14 @@ pub(crate) struct MarketListing {
     pub name: String,
     pub price: f64,
     pub lowest: Option<f64>,
+}
+
+pub(crate) struct TradeResultRow {
+    pub source: String,
+    pub target: String,
+    pub item_count: usize,
+    pub status: String,
+    pub message: String,
 }
 
 pub(crate) fn service_status() -> String {
@@ -248,6 +334,14 @@ pub(crate) fn account_views() -> Vec<AccountRow> {
                 trade_banned: account.trade_banned,
                 limited_account: account.limited_account,
                 health_last_checked: account.health_last_checked,
+                avatar_url: account.avatar_url,
+                persona_name: account.persona_name,
+                total_cards_earned: account.total_cards_earned,
+                total_items_sold: account.total_items_sold,
+                total_gross_earned: account.total_gross_earned,
+                total_net_earned: account.total_net_earned,
+                has_2fa: account.has_2fa,
+                has_identity_secret: account.has_identity_secret,
             })
             .collect()
     }
@@ -540,6 +634,219 @@ pub(crate) fn price_history(market_hash_name: &str) -> Option<(Vec<f64>, Option<
         let _ = market_hash_name;
         None
     }
+}
+
+pub(crate) fn save_account_credentials(
+    id: u64,
+    shared_secret: Option<String>,
+    identity_secret: Option<String>,
+    afk_reply: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::save_account_credentials(id, shared_secret, identity_secret, afk_reply)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (id, shared_secret, identity_secret, afk_reply);
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn run_consolidate(
+    target_id: u64,
+    source_ids: Vec<u64>,
+    cards_only: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::run_consolidate(target_id, source_ids, cards_only)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (target_id, source_ids, cards_only);
+        Err("Android only".to_string())
+    }
+}
+
+/// Returns `(results, busy)`.
+pub(crate) fn trade_results() -> (Vec<TradeResultRow>, bool) {
+    #[cfg(target_os = "android")]
+    {
+        let (rows, busy) = service::trade_results();
+        (
+            rows.into_iter()
+                .map(|row| TradeResultRow {
+                    source: row.source,
+                    target: row.target,
+                    item_count: row.item_count,
+                    status: row.status,
+                    message: row.message,
+                })
+                .collect(),
+            busy,
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        (Vec::new(), false)
+    }
+}
+
+pub(crate) fn trade_history() -> Vec<supbooster_core::data::TradeHistoryEntry> {
+    #[cfg(target_os = "android")]
+    {
+        service::trade_history()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Vec::new()
+    }
+}
+
+pub(crate) fn clear_trade_history() {
+    #[cfg(target_os = "android")]
+    service::clear_trade_history();
+}
+
+pub(crate) fn accept_gifts(id: u64) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::accept_gifts(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn friend_alts(id: u64) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::friend_alts(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn reprice_listings(id: u64) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::reprice_listings(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn smart_auto_sell(id: u64) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::smart_auto_sell(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn sell_selected(
+    id: u64,
+    asset_ids: Vec<String>,
+    strategy: supbooster_core::data::SellStrategy,
+    custom_offset: f64,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::sell_selected(id, asset_ids, strategy, custom_offset)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (id, asset_ids, strategy, custom_offset);
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn claim_free_games() {
+    #[cfg(target_os = "android")]
+    service::claim_free_games();
+}
+
+pub(crate) fn complete_discovery(id: u64) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::complete_discovery(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn action_message() -> String {
+    #[cfg(target_os = "android")]
+    {
+        service::action_message()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        String::new()
+    }
+}
+
+pub(crate) fn card_drops_csv() -> String {
+    #[cfg(target_os = "android")]
+    {
+        service::card_drops_csv()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        String::new()
+    }
+}
+
+pub(crate) fn accounts_csv() -> String {
+    #[cfg(target_os = "android")]
+    {
+        service::accounts_csv()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        String::new()
+    }
+}
+
+pub(crate) fn request_trade_url(id: u64) {
+    #[cfg(target_os = "android")]
+    service::request_trade_url(id);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+    }
+}
+
+pub(crate) fn take_trade_url_result() -> Option<(bool, String)> {
+    #[cfg(target_os = "android")]
+    {
+        service::take_trade_url_result()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn reset_account_stats() {
+    #[cfg(target_os = "android")]
+    service::reset_account_stats();
 }
 
 pub(crate) fn refresh_owned_games(id: u64) {

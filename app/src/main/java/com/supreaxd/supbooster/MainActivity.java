@@ -25,6 +25,9 @@ public class MainActivity extends NativeActivity {
     private static final int NOTIFICATION_PERMISSION_REQUEST = 1001;
     private static final int REQUEST_IMPORT_CONFIG = 2002;
     private static final int REQUEST_EXPORT_CONFIG = 2003;
+    private static final int REQUEST_EXPORT_TEXT = 2004;
+    private static String pendingExportText = null;
+    private static String pendingExportName = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -145,6 +148,62 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /** Called from the Rust dashboard through JNI. Writes generated text through SAF. */
+    public static void exportText(Context context, String filename, String content) {
+        if (!(context instanceof android.app.Activity)) {
+            Log.e(TAG, "exportText requires an Activity context");
+            return;
+        }
+        pendingExportText = content;
+        pendingExportName = filename;
+        String lowerName = filename == null ? "" : filename.toLowerCase();
+        String mime = "text/plain";
+        if (lowerName.endsWith(".csv")) {
+            mime = "text/csv";
+        } else if (lowerName.endsWith(".json")) {
+            mime = "application/json";
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType(mime);
+        intent.putExtra(Intent.EXTRA_TITLE, filename);
+        try {
+            ((android.app.Activity) context)
+                    .startActivityForResult(intent, REQUEST_EXPORT_TEXT);
+        } catch (Exception e) {
+            Log.e(TAG, "Unable to open the text export picker", e);
+            BoosterService.nativeImportResult(
+                    false, "Kaydetme penceresi açılamadı: " + e.getMessage());
+        }
+    }
+
+    private void handleTextExport(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            pendingExportText = null;
+            pendingExportName = null;
+            BoosterService.nativeImportResult(false, "Dışa aktarma iptal edildi.");
+            return;
+        }
+        String content = pendingExportText == null ? "" : pendingExportText;
+        pendingExportText = null;
+        try (java.io.OutputStream output =
+                     getContentResolver().openOutputStream(data.getData())) {
+            if (output == null) {
+                throw new IOException("Hedef dosya açılamadı");
+            }
+            output.write(content.getBytes(StandardCharsets.UTF_8));
+            output.flush();
+            BoosterService.nativeImportResult(
+                    true, "Dışa aktarıldı: " + (pendingExportName == null ? "dosya" : pendingExportName));
+        } catch (Exception e) {
+            Log.e(TAG, "Text export failed", e);
+            BoosterService.nativeImportResult(
+                    false, "Dışa aktarma hatası: " + e.getMessage());
+        } finally {
+            pendingExportName = null;
+        }
+    }
+
     private void handleConfigExport(int resultCode, Intent data) {
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             BoosterService.nativeImportResult(false, "Dışa aktarma iptal edildi.");
@@ -180,6 +239,10 @@ public class MainActivity extends NativeActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_EXPORT_CONFIG) {
             handleConfigExport(resultCode, data);
+            return;
+        }
+        if (requestCode == REQUEST_EXPORT_TEXT) {
+            handleTextExport(resultCode, data);
             return;
         }
         if (requestCode != REQUEST_IMPORT_CONFIG) {
