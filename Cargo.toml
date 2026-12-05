@@ -7,6 +7,14 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+# egui_glow 0.29.1 declares `precision mediump float` in its GLES shaders.
+# On phones the half-precision interpolation distorts glyph UVs at some font
+# scales (letters get stray strokes / clipped edges). Upstream fixed this in
+# emilk/egui#6893; we vendor the crate with that shader change until eframe is
+# upgraded. See vendor/egui_glow/PATCH.md.
+[patch.crates-io]
+egui_glow = { path = "vendor/egui_glow" }
+
 [profile.release]
 opt-level = 3
 lto = true

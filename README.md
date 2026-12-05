@@ -141,6 +141,17 @@ it, writes `files/config/booster_config.json`, reloads the worker and
 re-encrypts plaintext credentials. Never commit a generated config: it
 contains account credentials.
 
+### Patched dependency: `egui_glow` shaders
+
+`vendor/egui_glow` is the crates.io `egui_glow` 0.29.1 source with the GLES
+shader fix from [emilk/egui#6893](https://github.com/emilk/egui/pull/6893):
+`precision mediump float` became a `highp` request when the GPU supports it.
+Half-precision glyph UVs distorted text at some font/zoom sizes on Android
+(stray strokes on letters, clipped edges, especially at the 0.8x UI scale).
+The workspace `Cargo.toml` redirects the crate with `[patch.crates-io]`; drop
+the directory once eframe is upgraded past that fix. Details in
+`vendor/egui_glow/PATCH.md`.
+
 ## Known limitations
 
 - Market actions (list/cancel/bulk sell) and trade offers need a logged-in
