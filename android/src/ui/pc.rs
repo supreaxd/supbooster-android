@@ -1118,6 +1118,22 @@ impl PcView {
                     }
                     if method == "connect" {
                         self.connecting = false;
+                        if error.is("auth") {
+                            // The PC no longer knows this token (app data reset or
+                            // device revoked). Drop it so the next attempt pairs.
+                            let host = self.host.trim().to_string();
+                            let port = self
+                                .port
+                                .trim()
+                                .parse::<u16>()
+                                .unwrap_or(remote_client::DEFAULT_PORT);
+                            for server in &mut self.servers {
+                                if server.host == host && server.port == port {
+                                    server.token.clear();
+                                }
+                            }
+                            let _ = remote_client::save_servers(&self.servers);
+                        }
                     }
                     if method == "settings.put" && error.is("conflict") {
                         // Someone changed the settings on the PC itself; reload.
