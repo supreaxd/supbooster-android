@@ -1044,7 +1044,7 @@ pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeImportR
     let prefix = if success == jni::sys::JNI_TRUE {
         "OK"
     } else {
-        "HATA"
+        "ERROR"
     };
     service::set_config_message(format!("{prefix}: {message}"));
 }

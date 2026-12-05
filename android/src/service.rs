@@ -371,14 +371,29 @@ pub fn scan_active_drops() {
     });
 }
 
+fn language() -> supbooster_core::i18n::Language {
+    ui_settings().language
+}
+
 pub fn status() -> String {
+    let lang = language();
+    let pick = |en: &'static str, tr: &'static str, ru: &'static str| match lang {
+        supbooster_core::i18n::Language::Turkish => tr,
+        supbooster_core::i18n::Language::Russian => ru,
+        _ => en,
+    };
     if !RUNNING.load(Ordering::SeqCst) {
-        return "durduruldu".to_string();
+        return pick("stopped", "durduruldu", "остановлено").to_string();
     }
 
     let runtime_accounts = accounts().lock().unwrap();
     if runtime_accounts.is_empty() {
-        return "hesap yok · yapılandırma bekleniyor".to_string();
+        return pick(
+            "no accounts · waiting for configuration",
+            "hesap yok · yapılandırma bekleniyor",
+            "нет аккаунтов · ожидание настройки",
+        )
+        .to_string();
     }
 
     let total = runtime_accounts.len();
@@ -403,19 +418,25 @@ pub fn status() -> String {
 
     let mut parts = vec![format!("{boosting}/{total} boosting")];
     if connecting > 0 {
-        parts.push(format!("{connecting} bağlanıyor"));
+        parts.push(format!(
+            "{connecting} {}",
+            pick("connecting", "bağlanıyor", "подключение")
+        ));
     }
     if guard > 0 {
         parts.push(format!("{guard} Steam Guard"));
     }
     if reconnecting > 0 {
-        parts.push(format!("{reconnecting} yeniden bağlanıyor"));
+        parts.push(format!(
+            "{reconnecting} {}",
+            pick("reconnecting", "yeniden bağlanıyor", "переподключение")
+        ));
     }
     if paused > 0 {
-        parts.push(format!("{paused} oyunda"));
+        parts.push(format!("{paused} {}", pick("in game", "oyunda", "в игре")));
     }
     if errors > 0 {
-        parts.push(format!("{errors} hata"));
+        parts.push(format!("{errors} {}", pick("error", "hata", "ошибка")));
     }
     parts.join(" · ")
 }
@@ -480,7 +501,11 @@ pub fn account_views() -> Vec<AccountView> {
                 total_items_sold: account.total_items_sold,
                 total_gross_earned: account.total_gross_earned,
                 total_net_earned: account.total_net_earned,
-                has_2fa: account.shared_secret.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                has_2fa: account
+                    .shared_secret
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
                     || account
                         .refresh_token
                         .as_deref()
@@ -497,17 +522,33 @@ pub fn account_views() -> Vec<AccountView> {
 }
 
 fn status_label(status: &AccountStatus) -> String {
+    let lang = language();
+    let pick = |en: &'static str, tr: &'static str, ru: &'static str| match lang {
+        supbooster_core::i18n::Language::Turkish => tr,
+        supbooster_core::i18n::Language::Russian => ru,
+        _ => en,
+    };
     match status {
-        AccountStatus::Idle => "durdu".to_string(),
-        AccountStatus::Connecting => "bağlanıyor".to_string(),
-        AccountStatus::AwaitingSteamGuard { .. } => "Steam Guard bekleniyor".to_string(),
-        AccountStatus::Boosting => "boosting".to_string(),
-        AccountStatus::PausedForGame { app_name, .. } => format!("oyunda: {app_name}"),
+        AccountStatus::Idle => pick("stopped", "durdu", "остановлен").to_string(),
+        AccountStatus::Connecting => pick("connecting", "bağlanıyor", "подключение").to_string(),
+        AccountStatus::AwaitingSteamGuard { .. } => pick(
+            "Steam Guard required",
+            "Steam Guard bekleniyor",
+            "Требуется Steam Guard",
+        )
+        .to_string(),
+        AccountStatus::Boosting => pick("boosting", "kasılıyor", "фарм").to_string(),
+        AccountStatus::PausedForGame { app_name, .. } => {
+            format!("{}: {app_name}", pick("in game", "oyunda", "в игре"))
+        }
         AccountStatus::Reconnecting {
             attempt,
             retry_in_secs,
-        } => format!("yeniden bağlanıyor ({attempt}, {retry_in_secs}s)"),
-        AccountStatus::Error(error) => format!("hata: {error}"),
+        } => format!(
+            "{} ({attempt}, {retry_in_secs}s)",
+            pick("reconnecting", "yeniden bağlanıyor", "переподключение")
+        ),
+        AccountStatus::Error(error) => format!("{}: {error}", pick("error", "hata", "ошибка")),
     }
 }
 
@@ -1455,11 +1496,7 @@ pub fn run_consolidate(
         let live = target
             .lock()
             .map_err(|_| "account lock poisoned".to_string())?;
-        (
-            live.username.clone(),
-            live.steam_id,
-            live.proxy.clone(),
-        )
+        (live.username.clone(), live.steam_id, live.proxy.clone())
     };
     if target_sid == 0 {
         TRADE_BUSY.store(false, Ordering::SeqCst);
@@ -1548,9 +1585,7 @@ pub fn run_consolidate(
                 }
                 .to_string();
                 supbooster_core::data::record_trade_history(TradeHistoryEntry {
-                    timestamp: chrono::Local::now()
-                        .format("%Y-%m-%d %H:%M")
-                        .to_string(),
+                    timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
                     source_username: result.source_username.clone(),
                     target_username: result.target_username.clone(),
                     item_count: result.item_count,
@@ -1607,7 +1642,9 @@ pub fn accept_gifts(id: u64) -> Result<(), String> {
     let api_key = ui_settings().steam_web_api_key;
     set_action_message("Accepting gift offers...");
     steam::get_runtime().spawn(async move {
-        use supbooster_core::inventory::{fetch_and_accept_gift_offers, invalidate_inventory_cache};
+        use supbooster_core::inventory::{
+            fetch_and_accept_gift_offers, invalidate_inventory_cache,
+        };
         let key = if api_key.trim().is_empty() {
             None
         } else {
@@ -1671,15 +1708,7 @@ pub fn friend_alts(target_id: u64) -> Result<(), String> {
     set_action_message("Sending friend requests...");
     steam::get_runtime().spawn(async move {
         use supbooster_core::inventory::auto_friend_alts_and_main;
-        match auto_friend_alts_and_main(
-            main_sid,
-            main_user,
-            main_token,
-            main_proxy,
-            alts,
-        )
-        .await
-        {
+        match auto_friend_alts_and_main(main_sid, main_user, main_token, main_proxy, alts).await {
             Ok((added, total)) => {
                 set_action_message(format!("Friend requests: {added}/{total} succeeded."))
             }
@@ -1707,9 +1736,9 @@ pub fn reprice_listings(id: u64) -> Result<(), String> {
     steam::get_runtime().spawn(async move {
         use supbooster_core::inventory::auto_reprice_undercut_listings;
         match auto_reprice_undercut_listings(Some(token), steam_id, proxy, &settings).await {
-            Ok((scanned, repriced)) => set_action_message(format!(
-                "Repriced {repriced} of {scanned} listing(s)."
-            )),
+            Ok((scanned, repriced)) => {
+                set_action_message(format!("Repriced {repriced} of {scanned} listing(s)."))
+            }
             Err(error) => set_action_message(format!("Repricing failed: {error}")),
         }
         BUSY_REPRICE.store(false, Ordering::SeqCst);
@@ -1740,7 +1769,9 @@ pub fn sell_selected(
         .collect();
     if items.is_empty() {
         BUSY_AUTOSELL.store(false, Ordering::SeqCst);
-        return Err("No cached items matched the selection. Refresh the inventory first.".to_string());
+        return Err(
+            "No cached items matched the selection. Refresh the inventory first.".to_string(),
+        );
     }
     set_action_message("Listing selected items...");
     steam::get_runtime().spawn(async move {
@@ -1772,7 +1803,8 @@ pub fn sell_selected(
 }
 
 /// Runs the smart auto-sell pass for one account using the saved rules.
-pub fn smart_auto_sell(id: u64) -> Result<(), String> {    if BUSY_AUTOSELL.swap(true, Ordering::SeqCst) {
+pub fn smart_auto_sell(id: u64) -> Result<(), String> {
+    if BUSY_AUTOSELL.swap(true, Ordering::SeqCst) {
         return Err("Auto-sell is already running.".to_string());
     }
     let (steam_id, token, proxy, identity) = match account_web_session(id) {
@@ -1786,14 +1818,9 @@ pub fn smart_auto_sell(id: u64) -> Result<(), String> {    if BUSY_AUTOSELL.swap
     set_action_message("Smart auto-sell running...");
     steam::get_runtime().spawn(async move {
         use supbooster_core::inventory::run_smart_auto_sell_for_account;
-        let result = run_smart_auto_sell_for_account(
-            Some(token),
-            steam_id,
-            proxy,
-            identity,
-            &settings,
-        )
-        .await;
+        let result =
+            run_smart_auto_sell_for_account(Some(token), steam_id, proxy, identity, &settings)
+                .await;
         if result.total_sold > 0 {
             set_action_message(format!(
                 "Auto-sold {} item(s), ${:.2} net.",
@@ -1902,4 +1929,3 @@ pub fn accounts_csv() -> String {
     }
     out
 }
-

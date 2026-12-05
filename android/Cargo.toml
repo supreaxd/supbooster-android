@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "supbooster-android"
-version = "1.5.8"
+version = "1.5.9"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -65,3 +65,4 @@ name = "android.permission.INTERNET"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_NETWORK_STATE"
+

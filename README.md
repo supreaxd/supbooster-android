@@ -10,7 +10,9 @@ inside a foreground service, so boosting continues with the screen off.
 
 ## Features
 
-Eight tabs mirror the desktop app:
+Nine tabs mirror the desktop app (the bottom bar auto-collapses to the four
+most-used tabs — Panel, Drops, Items, Accounts — plus an **All** button; tap it
+to expand the full 3x3 grid and **Hide tabs** to collapse again):
 
 | Tab | What it does |
 | --- | --- |
@@ -18,9 +20,10 @@ Eight tabs mirror the desktop app:
 | **Drops** | Per-account drop scanner, account selector, add-all-drops, Queued/Pending filters, recent drops |
 | **Items** | Inventory with search/game/sort filters, multi-select, bulk sell (undercut, quick, market, custom offset, highest buy order), smart auto-sell, lock/whitelist context menu, market listings + undercut reprice |
 | **Trade** | Consolidate and Balance sub-tabs: main account/trade URL, chunked offers, gifts, friend requests, badge/gem advisor, duplicate catcher, history, CSV export |
-| **Accounts** | QR or username/password login, Steam Guard, per-account detail (games, preset, proxy, AFK reply, shared/identity secret), ban check, delete confirmation |
+| **Accounts** | QR or username/password login, Steam Guard, per-account detail (games, preset, proxy, AFK reply, shared/identity secret), ban check, delete confirmation. The game editor has **Add all games** / **Clear all** shortcuts plus an unsaved-changes indicator |
 | **Logs** | Live backend + UI logs, level filters, search, CSV/TXT export, copy, clear |
 | **Bot** | Telegram and Discord notifications, per-event toggles, custom card templates, test message |
+| **PC** | Connect to a SupBoost desktop running the PC Connection server: probe the certificate, pair once, then mirror status/accounts/settings/logs and run actions |
 | **Settings** | Dark/Light/System theme, presets, custom colors, EN/TR/RU, UI scale, inventory/pricing, proxy pool, AFK auto-reply, scheduler, auto-sell rules, automation & sync, data export, diagnostics |
 
 Also included:
@@ -31,6 +34,9 @@ Also included:
   lock, `specialUse` foreground service and boot autostart.
 - Credentials are encrypted at rest with an app-local ChaCha20-Poly1305 key
   (`files/config/secret.key`).
+- Fully localized UI (EN/TR/RU), including service status text, remote schema
+  labels and enum options, so the English UI no longer shows stray Turkish
+  strings.
 - SAF import/export for config, logs and CSV reports.
 - Optional **Mobile Connection** server: the PC app can mirror and edit every
   setting, list/start/stop accounts, tail logs and import accounts. Off by

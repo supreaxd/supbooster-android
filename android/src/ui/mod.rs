@@ -133,6 +133,7 @@ type ThemeSignature = (ThemeMode, [u8; 3], [u8; 3], [u8; 3], bool);
 pub struct App {
     controller: Option<ServiceController>,
     tab: Tab,
+    nav_expanded: bool,
     settings: AppSettings,
     settings_rev: u64,
     settings_dirty: bool,
@@ -216,6 +217,7 @@ impl App {
         Self {
             controller,
             tab: Tab::Dashboard,
+            nav_expanded: false,
             settings,
             settings_rev: {
                 #[cfg(target_os = "android")]
@@ -380,7 +382,10 @@ impl App {
                 );
             }
             Action::StartAll => {
-                let ids: Vec<u64> = crate::account_views().iter().map(|account| account.id).collect();
+                let ids: Vec<u64> = crate::account_views()
+                    .iter()
+                    .map(|account| account.id)
+                    .collect();
                 let mut started = 0usize;
                 for id in ids {
                     if crate::start_account(id).is_ok() {
@@ -400,7 +405,10 @@ impl App {
                 );
             }
             Action::StopAll => {
-                let ids: Vec<u64> = crate::account_views().iter().map(|account| account.id).collect();
+                let ids: Vec<u64> = crate::account_views()
+                    .iter()
+                    .map(|account| account.id)
+                    .collect();
                 let mut stopped = 0usize;
                 for id in ids {
                     if crate::stop_account(id).is_ok() {
@@ -704,16 +712,8 @@ impl App {
                 Icon::Wrench,
                 strings.pick("Logs", "Loglar", "Логи"),
             ),
-            (
-                Tab::Bot,
-                Icon::Send,
-                strings.pick("Bot", "Bot", "Бот"),
-            ),
-            (
-                Tab::Pc,
-                Icon::Link,
-                strings.pick("PC", "PC", "ПК"),
-            ),
+            (Tab::Bot, Icon::Send, strings.pick("Bot", "Bot", "Бот")),
+            (Tab::Pc, Icon::Link, strings.pick("PC", "PC", "ПК")),
             (
                 Tab::Settings,
                 Icon::Settings,
@@ -724,13 +724,68 @@ impl App {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().item_spacing.y = 2.0;
         let spacing = ui.spacing().item_spacing.x;
-        // Three rows of three: nine labelled tabs never overflow the panel,
-        // even at the largest UI scale.
-        let cols = 3.0;
-        let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
-        for row in entries.chunks(3) {
+
+        if self.nav_expanded {
+            // A thin collapse strip keeps the full grid one tap away while
+            // giving the content more room again.
+            let (rect, response) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::click());
+            let color = if response.hovered() { accent } else { idle };
+            let text = strings.pick("Hide tabs", "Sekmeleri gizle", "Скрыть вкладки");
+            let font = egui::FontId::proportional(9.5);
+            let galley = ui.fonts(|fonts| fonts.layout_no_wrap(text.to_owned(), font, color));
+            let total = 13.0 + 4.0 + galley.size().x;
+            let left = rect.center().x - total * 0.5;
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(left, rect.center().y - 6.5),
+                egui::Vec2::splat(13.0),
+            );
+            icons::paint(ui, Icon::ChevronDown, icon_rect, color);
+            ui.painter().galley(
+                egui::pos2(left + 17.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                color,
+            );
+            if response.clicked() {
+                self.nav_expanded = false;
+            }
+            ui.add_space(2.0);
+        }
+
+        if self.nav_expanded {
+            // Three rows of three: nine labelled tabs never overflow the panel,
+            // even at the largest UI scale.
+            let cols = 3.0;
+            let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
+            for row in entries.chunks(3) {
+                ui.horizontal(|ui| {
+                    for (tab, icon_kind, label) in row {
+                        let response = icons::nav_button(
+                            ui,
+                            width,
+                            42.0,
+                            *icon_kind,
+                            label,
+                            self.tab == *tab,
+                            accent,
+                            idle,
+                        );
+                        if response.clicked() {
+                            self.tab = *tab;
+                        }
+                    }
+                });
+            }
+        } else {
+            // Collapsed: the four most-used tabs stay pinned, plus one button
+            // that opens the full grid.
+            let primary = [Tab::Dashboard, Tab::Drops, Tab::Inventory, Tab::Accounts];
+            let cols = 5.0;
+            let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
             ui.horizontal(|ui| {
-                for (tab, icon_kind, label) in row {
+                for (tab, icon_kind, label) in
+                    entries.iter().filter(|(tab, _, _)| primary.contains(tab))
+                {
                     let response = icons::nav_button(
                         ui,
                         width,
@@ -744,6 +799,19 @@ impl App {
                     if response.clicked() {
                         self.tab = *tab;
                     }
+                }
+                let response = icons::nav_button(
+                    ui,
+                    width,
+                    42.0,
+                    Icon::ChevronUp,
+                    strings.pick("All", "Tümü", "Все"),
+                    false,
+                    accent,
+                    idle,
+                );
+                if response.clicked() {
+                    self.nav_expanded = true;
                 }
             });
         }
@@ -1396,9 +1464,13 @@ impl App {
             .iter()
             .filter(|account| account.status.to_lowercase().contains("boost"))
             .map(|account| {
-                crate::active_drops(account.steam_id)
-                    .len()
-                    .max(if account.card_count.unwrap_or(0) > 0 { 1 } else { 0 })
+                crate::active_drops(account.steam_id).len().max(
+                    if account.card_count.unwrap_or(0) > 0 {
+                        1
+                    } else {
+                        0
+                    },
+                )
             })
             .sum();
         let remaining_drops: u32 = accounts
@@ -1457,7 +1529,11 @@ impl App {
             ui,
             "free_games",
             Icon::Gift,
-            strings.pick("Free games & discovery", "Ücretsiz oyunlar & keşif", "Бесплатные игры"),
+            strings.pick(
+                "Free games & discovery",
+                "Ücretsiz oyunlar & keşif",
+                "Бесплатные игры",
+            ),
             false,
             |ui| {
                 ui.label(
@@ -1511,7 +1587,10 @@ impl App {
             },
         );
 
-        let total_sold: u64 = accounts.iter().map(|account| account.total_items_sold).sum();
+        let total_sold: u64 = accounts
+            .iter()
+            .map(|account| account.total_items_sold)
+            .sum();
         let gross: f64 = accounts
             .iter()
             .map(|account| account.total_gross_earned)
@@ -1628,11 +1707,7 @@ impl App {
                         let boosting = account.status.to_lowercase().contains("boost");
                         let fraction = (account.hours_boosted / max_hours).clamp(0.0, 1.0) as f32;
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(&account.username)
-                                    .size(10.0)
-                                    .color(muted(ui)),
-                            );
+                            ui.label(RichText::new(&account.username).size(10.0).color(muted(ui)));
                             let (rect, _) = ui.allocate_exact_size(
                                 Vec2::new((ui.available_width() - 90.0).max(60.0), 10.0),
                                 egui::Sense::hover(),
@@ -2106,11 +2181,7 @@ impl App {
                     } else {
                         pill(
                             ui,
-                            strings.pick(
-                                "No QR session",
-                                "QR oturumu yok",
-                                "Нет QR сессии",
-                            ),
+                            strings.pick("No QR session", "QR oturumu yok", "Нет QR сессии"),
                             muted(ui),
                         );
                     }
@@ -2210,6 +2281,45 @@ impl App {
                         .size(11.0)
                         .strong(),
                     );
+                    let can_add_all = !detail.owned_games.is_empty();
+                    if ui
+                        .add_enabled(
+                            can_add_all,
+                            egui::Button::new(strings.pick(
+                                "Add all games",
+                                "Tüm oyunları ekle",
+                                "Добавить все игры",
+                            ))
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        let mut changed = false;
+                        for game in &detail.owned_games {
+                            if !draft.games.iter().any(|g| g.app_id == game.app_id) {
+                                draft.games.push(game.clone());
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            draft.dirty = true;
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !draft.games.is_empty(),
+                            egui::Button::new(strings.pick(
+                                "Clear all",
+                                "Tümünü temizle",
+                                "Очистить",
+                            ))
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        draft.games.clear();
+                        draft.dirty = true;
+                    }
                     if draft.dirty {
                         ui.label(
                             RichText::new(strings.pick(
@@ -2858,9 +2968,7 @@ impl App {
                 .iter()
                 .filter(|drop| {
                     drop.remaining_cards > 0
-                        && !current_games
-                            .iter()
-                            .any(|game| game.app_id == drop.app_id)
+                        && !current_games.iter().any(|game| game.app_id == drop.app_id)
                 })
                 .count();
             let add_label = format!(
@@ -2868,10 +2976,7 @@ impl App {
                 strings.pick("Add all drops", "Tüm dropları ekle", "Добавить все дропы")
             );
             if ui
-                .add_enabled(
-                    addable > 0,
-                    egui::Button::new(add_label),
-                )
+                .add_enabled(addable > 0, egui::Button::new(add_label))
                 .clicked()
             {
                 if let Some(detail) = crate::account_detail(selected_id) {
@@ -2907,7 +3012,8 @@ impl App {
                                     "{} {added} {}",
                                     strings.pick("Added", "Eklendi", "Добавлено"),
                                     strings.pick("drop games to", "drop oyunu:", "игр с дропами:"),
-                                ) + " " + &selected_name,
+                                ) + " "
+                                    + &selected_name,
                             ),
                             Err(error) => push_log(&self.log, error),
                         }
@@ -2997,11 +3103,7 @@ impl App {
             |ui| {
                 let queued = drops
                     .iter()
-                    .filter(|drop| {
-                        current_games
-                            .iter()
-                            .any(|game| game.app_id == drop.app_id)
-                    })
+                    .filter(|drop| current_games.iter().any(|game| game.app_id == drop.app_id))
                     .count();
                 let pending = drops.len().saturating_sub(queued);
                 ui.horizontal_wrapped(|ui| {
@@ -3065,9 +3167,8 @@ impl App {
                     let filtered: Vec<_> = drops
                         .iter()
                         .filter(|drop| {
-                            let is_queued = current_games
-                                .iter()
-                                .any(|game| game.app_id == drop.app_id);
+                            let is_queued =
+                                current_games.iter().any(|game| game.app_id == drop.app_id);
                             match self.drops_filter {
                                 DropsFilter::Queued if !is_queued => false,
                                 DropsFilter::Pending if is_queued => false,
@@ -3087,9 +3188,7 @@ impl App {
                         );
                     }
                     for drop in filtered {
-                        let is_queued = current_games
-                            .iter()
-                            .any(|game| game.app_id == drop.app_id);
+                        let is_queued = current_games.iter().any(|game| game.app_id == drop.app_id);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(&drop.name).size(11.0));
                             pill(
@@ -3517,11 +3616,7 @@ impl App {
                     .len();
                     let label = format!(
                         "{} ({candidates})",
-                        strings.pick(
-                            "Smart auto-sell",
-                            "Akıllı auto-sell",
-                            "Умная автопродажа"
-                        )
+                        strings.pick("Smart auto-sell", "Akıllı auto-sell", "Умная автопродажа")
                     );
                     if ui
                         .add_enabled(candidates > 0, egui::Button::new(label).small())
@@ -3751,7 +3846,8 @@ impl App {
                     let gross: f64 = selected_items
                         .iter()
                         .filter_map(|item| {
-                            item.market_price.map(|price| strategy.compute_price(price, offset))
+                            item.market_price
+                                .map(|price| strategy.compute_price(price, offset))
                         })
                         .sum();
                     let net: f64 = selected_items
@@ -3809,11 +3905,9 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 let strategy_label = |value: SellStrategy| -> &str {
                                     match value {
-                                        SellStrategy::Undercut => strings.pick(
-                                            "Undercut",
-                                            "Altına kır",
-                                            "Ниже рынка",
-                                        ),
+                                        SellStrategy::Undercut => {
+                                            strings.pick("Undercut", "Altına kır", "Ниже рынка")
+                                        }
                                         SellStrategy::QuickSell => {
                                             strings.pick("Quick sell", "Hızlı sat", "Быстро")
                                         }
@@ -4265,12 +4359,18 @@ impl App {
         let accent = accent(ui);
 
         if accounts.is_empty() {
-            ui.label(RichText::new(strings.no_accounts).size(11.0).color(muted(ui)));
+            ui.label(
+                RichText::new(strings.no_accounts)
+                    .size(11.0)
+                    .color(muted(ui)),
+            );
             return;
         }
 
         if self.trade_target.is_none()
-            || !accounts.iter().any(|account| Some(account.id) == self.trade_target)
+            || !accounts
+                .iter()
+                .any(|account| Some(account.id) == self.trade_target)
         {
             self.trade_target = accounts.first().map(|account| account.id);
         }
@@ -4328,11 +4428,7 @@ impl App {
                         changed = true;
                     }
                     if ui
-                        .small_button(strings.pick(
-                            "Auto fetch",
-                            "Otomatik çek",
-                            "Получить",
-                        ))
+                        .small_button(strings.pick("Auto fetch", "Otomatik çek", "Получить"))
                         .clicked()
                     {
                         crate::request_trade_url(target_id);
@@ -4362,11 +4458,7 @@ impl App {
                 if ui
                     .checkbox(
                         &mut self.trade_cards_only,
-                        strings.pick(
-                            "Cards only",
-                            "Sadece kartlar",
-                            "Только карты",
-                        ),
+                        strings.pick("Cards only", "Sadece kartlar", "Только карты"),
                     )
                     .changed()
                 {
@@ -4512,11 +4604,7 @@ impl App {
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .small_button(strings.pick(
-                                "Select all",
-                                "Tümünü seç",
-                                "Выбрать все",
-                            ))
+                            .small_button(strings.pick("Select all", "Tümünü seç", "Выбрать все"))
                             .clicked()
                         {
                             for (id, _, eligible) in &selectable {
@@ -4526,11 +4614,7 @@ impl App {
                             }
                         }
                         if ui
-                            .small_button(strings.pick(
-                                "Clear",
-                                "Temizle",
-                                "Очистить",
-                            ))
+                            .small_button(strings.pick("Clear", "Temizle", "Очистить"))
                             .clicked()
                         {
                             self.trade_sources.clear();
@@ -4633,9 +4717,7 @@ impl App {
                             );
                         });
                         if !result.message.trim().is_empty() {
-                            ui.label(
-                                RichText::new(&result.message).size(9.5).color(muted(ui)),
-                            );
+                            ui.label(RichText::new(&result.message).size(9.5).color(muted(ui)));
                         }
                     }
                 },
@@ -4647,7 +4729,11 @@ impl App {
             ui,
             "trade_gifts",
             Icon::Gift,
-            strings.pick("Gifts & friends", "Hediyeler & arkadaşlar", "Подарки и друзья"),
+            strings.pick(
+                "Gifts & friends",
+                "Hediyeler & arkadaşlar",
+                "Подарки и друзья",
+            ),
             false,
             |ui| {
                 if ui
@@ -4713,7 +4799,8 @@ impl App {
             .iter()
             .map(|account| crate::inventory_items(account.steam_id))
             .collect();
-        let slices: Vec<&[InventoryItem]> = inventories.iter().map(|items| items.as_slice()).collect();
+        let slices: Vec<&[InventoryItem]> =
+            inventories.iter().map(|items| items.as_slice()).collect();
         let duplicates = collect_duplicates_across_accounts(
             &slices,
             &self.settings,
@@ -4775,11 +4862,7 @@ impl App {
                 false,
                 |ui| {
                     if ui
-                        .small_button(strings.pick(
-                            "Clear history",
-                            "Geçmişi temizle",
-                            "Очистить",
-                        ))
+                        .small_button(strings.pick("Clear history", "Geçmişi temizle", "Очистить"))
                         .clicked()
                     {
                         crate::clear_trade_history();
@@ -4792,9 +4875,7 @@ impl App {
                             for entry in history.iter().rev().take(25) {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(&entry.timestamp)
-                                            .size(9.0)
-                                            .color(muted(ui)),
+                                        RichText::new(&entry.timestamp).size(9.0).color(muted(ui)),
                                     );
                                     ui.label(
                                         RichText::new(format!(
@@ -4805,15 +4886,13 @@ impl App {
                                         ))
                                         .size(9.5),
                                     );
-                                    ui.label(
-                                        RichText::new(&entry.status)
-                                            .size(9.0)
-                                            .color(if entry.status == "Error" {
-                                                theme::danger(ui)
-                                            } else {
-                                                theme::success(ui)
-                                            }),
-                                    );
+                                    ui.label(RichText::new(&entry.status).size(9.0).color(
+                                        if entry.status == "Error" {
+                                            theme::danger(ui)
+                                        } else {
+                                            theme::success(ui)
+                                        },
+                                    ));
                                 });
                             }
                         });
@@ -4962,7 +5041,11 @@ impl App {
             true,
             |ui| {
                 if rows.is_empty() {
-                    ui.label(RichText::new(strings.no_accounts).size(11.0).color(muted(ui)));
+                    ui.label(
+                        RichText::new(strings.no_accounts)
+                            .size(11.0)
+                            .color(muted(ui)),
+                    );
                 }
                 for (id, username, steam_id, value, cards, sold, gross, net, hours) in &rows {
                     egui::Frame::none()
@@ -5365,11 +5448,7 @@ impl App {
 
         let message = crate::action_message();
         if !message.is_empty() {
-            ui.label(
-                RichText::new(message)
-                    .size(10.5)
-                    .color(theme::warning(ui)),
-            );
+            ui.label(RichText::new(message).size(10.5).color(theme::warning(ui)));
         }
 
         ui.add_space(6.0);
@@ -5408,20 +5487,12 @@ impl App {
                                 theme::success(ui),
                             );
                         } else {
-                            pill(
-                                ui,
-                                strings.pick("No 2FA", "2FA yok", "Нет 2FA"),
-                                muted(ui),
-                            );
+                            pill(ui, strings.pick("No 2FA", "2FA yok", "Нет 2FA"), muted(ui));
                         }
                         if account.has_identity_secret {
                             pill(
                                 ui,
-                                strings.pick(
-                                    "Market confirm",
-                                    "Pazar onayı",
-                                    "Подтверждение",
-                                ),
+                                strings.pick("Market confirm", "Pazar onayı", "Подтверждение"),
                                 accent,
                             );
                         }
@@ -5521,13 +5592,9 @@ impl App {
     fn logs_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
         let accent = accent(ui);
         ui.label(
-            RichText::new(strings.pick(
-                "Live logs",
-                "Canlı loglar",
-                "Живые логи",
-            ))
-            .size(20.0)
-            .strong(),
+            RichText::new(strings.pick("Live logs", "Canlı loglar", "Живые логи"))
+                .size(20.0)
+                .strong(),
         );
         ui.add_space(4.0);
 
@@ -5616,8 +5683,14 @@ impl App {
             for (filter, label) in [
                 (LogFilter::All, strings.pick("All", "Tümü", "Все")),
                 (LogFilter::Info, "Info"),
-                (LogFilter::Success, strings.pick("Success", "Başarılı", "Успех")),
-                (LogFilter::Warn, strings.pick("Warning", "Uyarı", "Внимание")),
+                (
+                    LogFilter::Success,
+                    strings.pick("Success", "Başarılı", "Успех"),
+                ),
+                (
+                    LogFilter::Warn,
+                    strings.pick("Warning", "Uyarı", "Внимание"),
+                ),
                 (LogFilter::Error, strings.pick("Error", "Hata", "Ошибка")),
             ] {
                 if ui
@@ -5665,12 +5738,7 @@ impl App {
                 for (level, line) in rows.iter().rev() {
                     let color = log_level_color(ui, level);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(level)
-                                .size(8.5)
-                                .color(color)
-                                .monospace(),
-                        );
+                        ui.label(RichText::new(level).size(8.5).color(color).monospace());
                         ui.label(RichText::new(line).size(9.5).monospace());
                     });
                 }
@@ -5680,9 +5748,13 @@ impl App {
     fn bot_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
         let mut changed = false;
         ui.label(
-            RichText::new(strings.pick("Bot & notifications", "Bot & bildirimler", "Бот и уведомления"))
-                .size(20.0)
-                .strong(),
+            RichText::new(strings.pick(
+                "Bot & notifications",
+                "Bot & bildirimler",
+                "Бот и уведомления",
+            ))
+            .size(20.0)
+            .strong(),
         );
         ui.add_space(4.0);
         ui.label(
@@ -6600,11 +6672,7 @@ impl App {
                 if ui
                     .checkbox(
                         &mut self.settings.afk_auto_reply,
-                        strings.pick(
-                            "AFK auto-reply",
-                            "AFK otomatik yanıt",
-                            "AFK-автоответ",
-                        ),
+                        strings.pick("AFK auto-reply", "AFK otomatik yanıt", "AFK-автоответ"),
                     )
                     .changed()
                 {
@@ -6760,19 +6828,11 @@ impl App {
                     for (value, label) in [
                         (
                             &mut self.settings.auto_sell_cards_only,
-                            strings.pick(
-                                "Cards only",
-                                "Sadece kartlar",
-                                "Только карты",
-                            ),
+                            strings.pick("Cards only", "Sadece kartlar", "Только карты"),
                         ),
                         (
                             &mut self.settings.auto_sell_duplicates_only,
-                            strings.pick(
-                                "Duplicates only",
-                                "Sadece kopyalar",
-                                "Только дубли",
-                            ),
+                            strings.pick("Duplicates only", "Sadece kopyalar", "Только дубли"),
                         ),
                     ] {
                         if ui.checkbox(value, label).changed() {
@@ -6790,11 +6850,9 @@ impl App {
                     );
                     if ui
                         .add(
-                            egui::TextEdit::singleline(
-                                &mut self.settings.auto_sell_game_filter,
-                            )
-                            .hint_text("Counter-Strike 2, Dota 2")
-                            .desired_width(f32::INFINITY),
+                            egui::TextEdit::singleline(&mut self.settings.auto_sell_game_filter)
+                                .hint_text("Counter-Strike 2, Dota 2")
+                                .desired_width(f32::INFINITY),
                         )
                         .changed()
                     {
@@ -6823,9 +6881,11 @@ impl App {
                                 SellStrategy::CustomOffset => {
                                     strings.pick("Custom offset", "Özel ofset", "Свой отступ")
                                 }
-                                SellStrategy::HighestBuyOrder => {
-                                    strings.pick("Highest buy order", "En yüksek alım", "Лучший ордер")
-                                }
+                                SellStrategy::HighestBuyOrder => strings.pick(
+                                    "Highest buy order",
+                                    "En yüksek alım",
+                                    "Лучший ордер",
+                                ),
                             }
                         };
                         egui::ComboBox::from_id_salt("settings_sell_strategy")
@@ -6972,21 +7032,13 @@ impl App {
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .button(strings.pick(
-                            "Card drops CSV",
-                            "Kart düşüşleri CSV",
-                            "CSV дропов",
-                        ))
+                        .button(strings.pick("Card drops CSV", "Kart düşüşleri CSV", "CSV дропов"))
                         .clicked()
                     {
                         action = Some(Action::ExportCardDropsCsv);
                     }
                     if ui
-                        .button(strings.pick(
-                            "Accounts CSV",
-                            "Hesaplar CSV",
-                            "CSV аккаунтов",
-                        ))
+                        .button(strings.pick("Accounts CSV", "Hesaplar CSV", "CSV аккаунтов"))
                         .clicked()
                     {
                         action = Some(Action::ExportAccountsCsv);
@@ -7004,11 +7056,7 @@ impl App {
                         action = Some(Action::Export);
                     }
                     if ui
-                        .button(strings.pick(
-                            "Import config",
-                            "Config içe aktar",
-                            "Импорт конфига",
-                        ))
+                        .button(strings.pick("Import config", "Config içe aktar", "Импорт конфига"))
                         .clicked()
                     {
                         action = Some(Action::Import);
@@ -7272,7 +7320,11 @@ impl App {
                         ui.label(
                             RichText::new(format!(
                                 "{} {}",
-                                strings.pick("Listening on port", "Dinlenen port", "Listening on port"),
+                                strings.pick(
+                                    "Listening on port",
+                                    "Dinlenen port",
+                                    "Listening on port"
+                                ),
                                 remote.port
                             ))
                             .size(10.5)
@@ -7312,12 +7364,7 @@ impl App {
                                 ))
                                 .size(11.0),
                             );
-                            ui.label(
-                                RichText::new(code)
-                                    .size(20.0)
-                                    .strong()
-                                    .color(accent(ui)),
-                            );
+                            ui.label(RichText::new(code).size(20.0).strong().color(accent(ui)));
                             ui.label(
                                 RichText::new(format!("({}s)", remote.pair_seconds_left))
                                     .size(9.0)

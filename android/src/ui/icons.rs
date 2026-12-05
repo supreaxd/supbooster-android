@@ -31,6 +31,7 @@ pub enum Icon {
     Key,
     User,
     ChevronDown,
+    ChevronUp,
     ChevronRight,
     Trash,
     Play,
@@ -384,6 +385,10 @@ pub fn paint(ui: &Ui, icon_kind: Icon, rect: Rect, color: Color32) {
         Icon::ChevronDown => {
             line(p(-0.22, -0.10), p(0.0, 0.12));
             line(p(0.0, 0.12), p(0.22, -0.10));
+        }
+        Icon::ChevronUp => {
+            line(p(-0.22, 0.10), p(0.0, -0.12));
+            line(p(0.0, -0.12), p(0.22, 0.10));
         }
         Icon::ChevronRight => {
             line(p(-0.10, -0.22), p(0.12, 0.0));

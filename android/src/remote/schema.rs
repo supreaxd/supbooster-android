@@ -1,4 +1,4 @@
-//! Builds a UI-agnostic description of `AppSettings` so the PC can render a
+﻿//! Builds a UI-agnostic description of `AppSettings` so the PC can render a
 //! settings form without sharing Rust types with the phone.
 
 use serde_json::{json, Map, Value};
@@ -44,19 +44,54 @@ fn humanize(key: &str) -> String {
     out
 }
 
-fn label_for(key: &str) -> String {
+fn label_for(key: &str) -> (String, String, String) {
     match key {
-        "remote_enabled" => "Uzaktan yönetim".to_string(),
-        "remote_port" => "Port".to_string(),
-        "remote_allow_wan" => "İnternet üzerinden erişim".to_string(),
-        "remote_confirm_destructive" => "Yıkıcı işlemlerde onay".to_string(),
-        "ui_scale" => "Arayüz ölçeği".to_string(),
-        "theme_mode" => "Tema".to_string(),
-        "language" => "Dil".to_string(),
-        "telegram_bot_token" => "Telegram bot token".to_string(),
-        "discord_webhook_url" => "Discord webhook".to_string(),
-        "steam_web_api_key" => "Steam Web API anahtarı".to_string(),
-        _ => humanize(key),
+        "remote_enabled" => (
+            "Remote control".to_string(),
+            "Uzaktan yÃ¶netim".to_string(),
+            "Ğ£Ğ´Ğ°Ğ»Ñ‘Ğ½Ğ½Ğ¾Ğµ ÑƒĞ¿Ñ€Ğ°Ğ²Ğ»ĞµĞ½Ğ¸Ğµ".to_string(),
+        ),
+        "remote_port" => ("Port".to_string(), "Port".to_string(), "ĞŸĞ¾Ñ€Ñ‚".to_string()),
+        "remote_allow_wan" => (
+            "Internet access".to_string(),
+            "Ä°nternet Ã¼zerinden eriÅŸim".to_string(),
+            "Ğ”Ğ¾ÑÑ‚ÑƒĞ¿ Ñ‡ĞµÑ€ĞµĞ· Ğ¸Ğ½Ñ‚ĞµÑ€Ğ½ĞµÑ‚".to_string(),
+        ),
+        "remote_confirm_destructive" => (
+            "Confirm destructive actions".to_string(),
+            "YÄ±kÄ±cÄ± iÅŸlemlerde onay".to_string(),
+            "ĞŸĞ¾Ğ´Ñ‚Ğ²ĞµÑ€Ğ¶Ğ´Ğ°Ñ‚ÑŒ Ğ¾Ğ¿Ğ°ÑĞ½Ñ‹Ğµ Ğ´ĞµĞ¹ÑÑ‚Ğ²Ğ¸Ñ".to_string(),
+        ),
+        "ui_scale" => (
+            "Interface scale".to_string(),
+            "ArayÃ¼z Ã¶lÃ§eÄŸi".to_string(),
+            "ĞœĞ°ÑÑˆÑ‚Ğ°Ğ± Ğ¸Ğ½Ñ‚ĞµÑ€Ñ„ĞµĞ¹ÑĞ°".to_string(),
+        ),
+        "theme_mode" => ("Theme".to_string(), "Tema".to_string(), "Ğ¢ĞµĞ¼Ğ°".to_string()),
+        "language" => (
+            "Language".to_string(),
+            "Dil".to_string(),
+            "Ğ¯Ğ·Ñ‹Ğº".to_string(),
+        ),
+        "telegram_bot_token" => (
+            "Telegram bot token".to_string(),
+            "Telegram bot token".to_string(),
+            "Ğ¢Ğ¾ĞºĞµĞ½ Telegram-Ğ±Ğ¾Ñ‚Ğ°".to_string(),
+        ),
+        "discord_webhook_url" => (
+            "Discord webhook".to_string(),
+            "Discord webhook".to_string(),
+            "Discord webhook".to_string(),
+        ),
+        "steam_web_api_key" => (
+            "Steam Web API key".to_string(),
+            "Steam Web API anahtarÄ±".to_string(),
+            "ĞšĞ»ÑÑ‡ Steam Web API".to_string(),
+        ),
+        _ => {
+            let label = humanize(key);
+            (label.clone(), label.clone(), label)
+        }
     }
 }
 
@@ -124,52 +159,78 @@ fn group_for(key: &str) -> &'static str {
     "general"
 }
 
-const GROUPS: &[(&str, &str, &str)] = &[
-    ("general", "General", "Genel"),
-    ("appearance", "Appearance", "Görünüm"),
-    ("remote", "Mobile Connection", "Mobil bağlantı"),
-    ("notifications", "Notifications", "Bildirimler"),
-    ("drops", "Drops & inventory", "Drop ve envanter"),
-    ("trading", "Trading", "Ticaret"),
-    ("scheduler", "Scheduler", "Zamanlayıcı"),
-    ("system", "System", "Sistem"),
+const GROUPS: &[(&str, &str, &str, &str)] = &[
+    ("general", "General", "Genel", "ĞĞ±Ñ‰Ğ¸Ğµ"),
+    ("appearance", "Appearance", "GÃ¶rÃ¼nÃ¼m", "Ğ’Ğ½ĞµÑˆĞ½Ğ¸Ğ¹ Ğ²Ğ¸Ğ´"),
+    (
+        "remote",
+        "Mobile Connection",
+        "Mobil baÄŸlantÄ±",
+        "ĞœĞ¾Ğ±Ğ¸Ğ»ÑŒĞ½Ğ¾Ğµ Ğ¿Ğ¾Ğ´ĞºĞ»ÑÑ‡ĞµĞ½Ğ¸Ğµ",
+    ),
+    (
+        "notifications",
+        "Notifications",
+        "Bildirimler",
+        "Ğ£Ğ²ĞµĞ´Ğ¾Ğ¼Ğ»ĞµĞ½Ğ¸Ñ",
+    ),
+    (
+        "drops",
+        "Drops & inventory",
+        "Drop ve envanter",
+        "Ğ”Ñ€Ğ¾Ğ¿ Ğ¸ Ğ¸Ğ½Ğ²ĞµĞ½Ñ‚Ğ°Ñ€ÑŒ",
+    ),
+    ("trading", "Trading", "Ticaret", "Ğ¢Ğ¾Ñ€Ğ³Ğ¾Ğ²Ğ»Ñ"),
+    ("scheduler", "Scheduler", "ZamanlayÄ±cÄ±", "ĞŸĞ»Ğ°Ğ½Ğ¸Ñ€Ğ¾Ğ²Ñ‰Ğ¸Ğº"),
+    ("system", "System", "Sistem", "Ğ¡Ğ¸ÑÑ‚ĞµĞ¼Ğ°"),
 ];
 
 fn enum_options(key: &str) -> Option<Vec<Value>> {
-    let options: &[(&str, &str, &str)] = match key {
+    let options: &[(&str, &str, &str, &str)] = match key {
         "language" => &[
-            ("English", "English", "İngilizce"),
-            ("Turkish", "Turkish", "Türkçe"),
-            ("Russian", "Russian", "Rusça"),
+            ("English", "English", "Ä°ngilizce", "ĞĞ½Ğ³Ğ»Ğ¸Ğ¹ÑĞºĞ¸Ğ¹"),
+            ("Turkish", "Turkish", "TÃ¼rkÃ§e", "Ğ¢ÑƒÑ€ĞµÑ†ĞºĞ¸Ğ¹"),
+            ("Russian", "Russian", "RusÃ§a", "Ğ ÑƒÑÑĞºĞ¸Ğ¹"),
         ],
         "theme_mode" => &[
-            ("Dark", "Dark", "Koyu"),
-            ("Light", "Light", "Açık"),
-            ("System", "System", "Sistem"),
+            ("Dark", "Dark", "Koyu", "Ğ¢Ñ‘Ğ¼Ğ½Ğ°Ñ"),
+            ("Light", "Light", "AÃ§Ä±k", "Ğ¡Ğ²ĞµÑ‚Ğ»Ğ°Ñ"),
+            ("System", "System", "Sistem", "Ğ¡Ğ¸ÑÑ‚ĞµĞ¼Ğ½Ğ°Ñ"),
+            ("HyperGlass", "HyperGlass", "HyperGlass", "HyperGlass"),
         ],
         "sell_strategy" => &[
-            ("Undercut", "Undercut", "Altına kır"),
-            ("QuickSell", "Quick sell", "Hızlı sat"),
-            ("MarketPrice", "Market price", "Pazar fiyatı"),
-            ("CustomOffset", "Custom offset", "Özel ofset"),
-            ("HighestBuyOrder", "Highest buy order", "En yüksek alım"),
+            ("Undercut", "Undercut", "AltÄ±na kÄ±r", "ĞŸĞ¾Ğ´Ñ€ĞµĞ·Ğ°Ñ‚ÑŒ"),
+            ("QuickSell", "Quick sell", "HÄ±zlÄ± sat", "Ğ‘Ñ‹ÑÑ‚Ñ€Ğ°Ñ Ğ¿Ñ€Ğ¾Ğ´Ğ°Ğ¶Ğ°"),
+            (
+                "MarketPrice",
+                "Market price",
+                "Pazar fiyatÄ±",
+                "Ğ Ñ‹Ğ½Ğ¾Ñ‡Ğ½Ğ°Ñ Ñ†ĞµĞ½Ğ°",
+            ),
+            ("CustomOffset", "Custom offset", "Ã–zel ofset", "Ğ¡Ğ²Ğ¾Ğ¹ Ğ¾Ñ‚ÑÑ‚ÑƒĞ¿"),
+            (
+                "HighestBuyOrder",
+                "Highest buy order",
+                "En yÃ¼ksek alÄ±m",
+                "ĞœĞ°ĞºÑ. Ñ†ĞµĞ½Ğ° Ğ¿Ğ¾ĞºÑƒĞ¿ĞºĞ¸",
+            ),
         ],
         "display_currency" => &[
-            ("Usd", "USD", "USD"),
-            ("Try", "TRY", "TRY"),
-            ("Eur", "EUR", "EUR"),
-            ("Rub", "RUB", "RUB"),
-            ("Gbp", "GBP", "GBP"),
+            ("Usd", "USD", "USD", "USD"),
+            ("Try", "TRY", "TRY", "TRY"),
+            ("Eur", "EUR", "EUR", "EUR"),
+            ("Rub", "RUB", "RUB", "RUB"),
+            ("Gbp", "GBP", "GBP", "GBP"),
         ],
         _ => return None,
     };
     Some(
         options
             .iter()
-            .map(|(value, en, tr)| {
+            .map(|(value, en, tr, ru)| {
                 json!({
                     "value": value,
-                    "label": {"en": en, "tr": tr, "ru": en},
+                    "label": {"en": en, "tr": tr, "ru": ru},
                 })
             })
             .collect(),
@@ -225,7 +286,7 @@ fn field_value(key: &str, value: &Value) -> Option<Value> {
     field.insert("kind".to_string(), Value::String(kind.to_string()));
     field.insert(
         "label".to_string(),
-        json!({"en": label, "tr": label, "ru": label}),
+        json!({"en": label.0, "tr": label.1, "ru": label.2}),
     );
     field.insert("secret".to_string(), Value::Bool(is_secret(key)));
     field.insert("multiline".to_string(), Value::Bool(kind == "object"));
@@ -247,7 +308,7 @@ pub fn build(settings: &AppSettings) -> Value {
     let object = snapshot.as_object().cloned().unwrap_or_default();
 
     let mut buckets: Vec<(&'static str, Vec<Value>)> =
-        GROUPS.iter().map(|(id, _, _)| (*id, Vec::new())).collect();
+        GROUPS.iter().map(|(id, _, _, _)| (*id, Vec::new())).collect();
 
     for (key, value) in object {
         let Some(field) = field_value(&key, &value) else {
@@ -261,14 +322,14 @@ pub fn build(settings: &AppSettings) -> Value {
 
     let groups: Vec<Value> = GROUPS
         .iter()
-        .filter_map(|(id, en, tr)| {
+        .filter_map(|(id, en, tr, ru)| {
             let (_, fields) = buckets.iter().find(|(bucket_id, _)| bucket_id == id)?;
             if fields.is_empty() {
                 return None;
             }
             Some(json!({
                 "id": id,
-                "title": {"en": en, "tr": tr, "ru": en},
+                "title": {"en": en, "tr": tr, "ru": ru},
                 "fields": fields,
             }))
         })
