@@ -8,18 +8,22 @@
 //! - the bottom bar switches between Dashboard / Drops / Inventory / Trade /
 //!   Settings, and the settings page keeps the desktop theme editor.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use supbooster_core::data::{AppSettings, CustomThemeColors, ThemeMode};
+use supbooster_core::data::{
+    AppSettings, CustomThemeColors, GameEntry, InventoryItem, PersonaState, ThemeMode,
+};
 use supbooster_core::i18n::{get_strings, Language, Strings};
 
 use crate::ServiceController;
 
 mod theme;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Dashboard,
     Drops,
@@ -34,6 +38,30 @@ enum Preset {
     Dracula,
     Solarized,
     Default,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryFilter {
+    All,
+    Cards,
+    Marketable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventorySort {
+    GameAsc,
+    NameAsc,
+    PriceDesc,
+    PriceAsc,
+    AmountDesc,
+}
+
+struct AccountDraft {
+    id: u64,
+    custom_title: String,
+    persona_state: PersonaState,
+    games: Vec<GameEntry>,
+    dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +90,19 @@ pub struct App {
     last_theme: Option<ThemeSignature>,
     probe_text: String,
     log: Arc<Mutex<Vec<String>>>,
+    selected_account: Option<u64>,
+    detail_draft: Option<AccountDraft>,
+    detail_search: String,
+    inventory_account: Option<u64>,
+    inventory_search: String,
+    inventory_game: Option<String>,
+    inventory_filter: InventoryFilter,
+    inventory_sort: InventorySort,
+    store_search: String,
+    store_results: Arc<Mutex<Vec<(u32, String)>>>,
+    store_searching: Arc<AtomicBool>,
+    manual_appid: String,
+    manual_name: String,
 }
 
 impl App {
@@ -86,12 +127,46 @@ impl App {
             last_theme: None,
             probe_text: String::new(),
             log: Arc::new(Mutex::new(vec![initial_log])),
+            selected_account: None,
+            detail_draft: None,
+            detail_search: String::new(),
+            inventory_account: None,
+            inventory_search: String::new(),
+            inventory_game: None,
+            inventory_filter: InventoryFilter::All,
+            inventory_sort: InventorySort::GameAsc,
+            store_search: String::new(),
+            store_results: Arc::new(Mutex::new(Vec::new())),
+            store_searching: Arc::new(AtomicBool::new(false)),
+            manual_appid: String::new(),
+            manual_name: String::new(),
         }
     }
 
     fn mark_dirty(&mut self) {
         self.settings_dirty = true;
         self.settings_dirty_at = Some(Instant::now());
+    }
+
+    fn open_account(&mut self, id: u64) {
+        let Some(detail) = crate::account_detail(id) else {
+            return;
+        };
+        self.detail_draft = Some(AccountDraft {
+            id,
+            custom_title: detail.custom_title,
+            persona_state: detail.persona_state,
+            games: detail.games,
+            dirty: false,
+        });
+        self.detail_search.clear();
+        self.store_search.clear();
+        self.manual_appid.clear();
+        self.manual_name.clear();
+        if let Ok(mut results) = self.store_results.lock() {
+            results.clear();
+        }
+        self.selected_account = Some(id);
     }
 
     fn run_action(&mut self, action: Action, ctx: &egui::Context) {
@@ -282,13 +357,25 @@ impl App {
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if action_button(ui, strings.btn_start, theme::success(ui)) {
+            if action_button(
+                ui,
+                strings.pick("Start", "Başlat", "Старт"),
+                theme::success(ui),
+            ) {
                 self.run_action(Action::Start, ui.ctx());
             }
-            if action_button(ui, strings.btn_stop, theme::danger(ui)) {
+            if action_button(
+                ui,
+                strings.pick("Stop", "Durdur", "Стоп"),
+                theme::danger(ui),
+            ) {
                 self.run_action(Action::Stop, ui.ctx());
             }
-            if action_button(ui, strings.btn_restart, accent) {
+            if action_button(
+                ui,
+                strings.pick("Restart", "Yeniden başlat", "Перезапуск"),
+                accent,
+            ) {
                 self.run_action(Action::Restart, ui.ctx());
             }
             if action_button(ui, strings.pick("Import", "İçe aktar", "Импорт"), accent) {
@@ -359,6 +446,11 @@ impl App {
     }
 
     fn dashboard_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        if let Some(id) = self.selected_account {
+            self.account_detail_tab(ui, strings, id);
+            return;
+        }
+
         let status = crate::service_status();
         let accounts = crate::account_views();
         let accent = accent(ui);
@@ -450,7 +542,9 @@ impl App {
                 );
             } else {
                 for account in &accounts {
-                    account_card(ui, account, strings);
+                    if account_card(ui, account, strings) {
+                        self.open_account(account.id);
+                    }
                     ui.add_space(6.0);
                 }
             }
@@ -500,6 +594,544 @@ impl App {
 
         if let Some(action) = action {
             self.run_action(action, ui.ctx());
+        }
+    }
+
+    fn account_detail_tab(&mut self, ui: &mut egui::Ui, strings: &Strings, id: u64) {
+        let detail = match crate::account_detail(id) {
+            Some(detail) => detail,
+            None => {
+                self.selected_account = None;
+                self.detail_draft = None;
+                return;
+            }
+        };
+
+        if self.detail_draft.as_ref().map(|draft| draft.id) != Some(id) {
+            self.detail_draft = Some(AccountDraft {
+                id,
+                custom_title: detail.custom_title.clone(),
+                persona_state: detail.persona_state,
+                games: detail.games.clone(),
+                dirty: false,
+            });
+        }
+
+        let mut draft = match self.detail_draft.take() {
+            Some(draft) => draft,
+            None => return,
+        };
+        let mut go_back = false;
+        let mut save_requested = false;
+        let mut refresh_library = false;
+        let accent = accent(ui);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(RichText::new(strings.pick("< Back", "< Geri", "< Назад")).size(13.0))
+                .clicked()
+            {
+                go_back = true;
+            }
+            ui.label(RichText::new(&detail.username).size(19.0).strong());
+            pill(
+                ui,
+                &localize_status(strings, &detail.status),
+                status_color(ui, &detail.status),
+            );
+        });
+        ui.add_space(4.0);
+
+        section(ui, "detail_summary", "👤", &detail.username, true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "⏱ {:.1} {}",
+                        detail.hours_boosted, strings.hours_unit
+                    ))
+                    .size(11.0),
+                );
+                ui.label(
+                    RichText::new(format!("SteamID {}", detail.steam_id))
+                        .size(10.5)
+                        .color(muted(ui)),
+                );
+            });
+        });
+
+        section(
+            ui,
+            "detail_presence",
+            "✏️",
+            strings.label_custom_title,
+            true,
+            |ui| {
+                ui.label(
+                    RichText::new(strings.label_custom_title_hint)
+                        .size(10.5)
+                        .color(muted(ui)),
+                );
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut draft.custom_title)
+                        .hint_text(strings.label_custom_title_hint)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                if response.changed() {
+                    draft.dirty = true;
+                }
+
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(strings.pick("Tags:", "Etiketler:", "Теги:"))
+                            .size(10.5)
+                            .color(muted(ui)),
+                    );
+                    for tag in ["(hours)h", "(games) games", "{time}", "{date}"] {
+                        if ui.small_button(tag).clicked() {
+                            append_tag(&mut draft.custom_title, tag);
+                            draft.dirty = true;
+                        }
+                    }
+                });
+
+                let preview = supbooster_core::steam::preview_dynamic_title(
+                    draft.custom_title.trim(),
+                    detail.hours_boosted,
+                    draft.games.len(),
+                );
+                if !preview.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {preview}",
+                            strings.pick("Preview", "Önizleme", "Предпросмотр")
+                        ))
+                        .size(11.0)
+                        .color(accent),
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new(strings.label_persona_status).size(11.0));
+                egui::ComboBox::from_id_salt("detail_persona_combo")
+                    .selected_text(persona_label(strings, draft.persona_state))
+                    .show_ui(ui, |ui| {
+                        for persona in [
+                            PersonaState::Online,
+                            PersonaState::Invisible,
+                            PersonaState::Away,
+                            PersonaState::Busy,
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut draft.persona_state,
+                                    persona,
+                                    persona_label(strings, persona),
+                                )
+                                .changed()
+                            {
+                                draft.dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+
+        section(
+            ui,
+            "detail_games",
+            "🎮",
+            strings.label_games_to_boost,
+            true,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            draft.games.len(),
+                            strings.games_count_unit
+                        ))
+                        .size(11.0)
+                        .strong(),
+                    );
+                    if draft.dirty {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Unsaved changes",
+                                "Kaydedilmemiş değişiklikler",
+                                "Несохранённые изменения",
+                            ))
+                            .size(10.0)
+                            .color(theme::warning(ui)),
+                        );
+                    }
+                });
+
+                if draft.games.is_empty() {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "No games selected yet.",
+                            "Henüz oyun seçilmedi.",
+                            "Игры не выбраны.",
+                        ))
+                        .size(11.0)
+                        .color(muted(ui)),
+                    );
+                } else {
+                    let selected_games = draft.games.clone();
+                    egui::ScrollArea::vertical()
+                        .id_salt("detail_selected_games")
+                        .max_height(170.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for game in selected_games {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("x").clicked() {
+                                        draft.games.retain(|g| g.app_id != game.app_id);
+                                        draft.dirty = true;
+                                    }
+                                    ui.label(RichText::new(&game.name).size(11.0));
+                                    ui.label(
+                                        RichText::new(format!("#{}", game.app_id))
+                                            .size(10.0)
+                                            .color(muted(ui)),
+                                    );
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("🔎").size(12.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.detail_search)
+                            .hint_text(strings.pick(
+                                "Search your Steam library...",
+                                "Steam kütüphanende ara...",
+                                "Поиск в библиотеке Steam...",
+                            ))
+                            .desired_width(f32::INFINITY),
+                    );
+                    let refreshing = crate::busy_state().games;
+                    let label = if refreshing {
+                        strings.pick("Loading...", "Yükleniyor...", "Загрузка...")
+                    } else {
+                        strings.pick(
+                            "Reload library",
+                            "Kütüphaneyi yenile",
+                            "Обновить библиотеку",
+                        )
+                    };
+                    if ui
+                        .add_enabled(!refreshing, egui::Button::new(label).small())
+                        .clicked()
+                    {
+                        refresh_library = true;
+                    }
+                    if refreshing {
+                        ui.spinner();
+                    }
+                });
+
+                if detail.owned_games.is_empty() && draft.games.is_empty() {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "Library not loaded yet. Start boosting once or reload the library.",
+                            "Kütüphane henüz yüklenmedi. Bir kez boost başlat veya kütüphaneyi yenile.",
+                            "Библиотека ещё не загружена. Запустите буст или обновите её.",
+                        ))
+                        .size(11.0)
+                        .color(muted(ui)),
+                    );
+                } else {
+                    let query = self.detail_search.trim().to_lowercase();
+                    let matches = |game: &GameEntry| {
+                        query.is_empty()
+                            || game.name.to_lowercase().contains(&query)
+                            || game.app_id.to_string().contains(&query)
+                    };
+                    let mut filtered: Vec<GameEntry> = detail
+                        .owned_games
+                        .iter()
+                        .filter(|game| matches(game))
+                        .cloned()
+                        .collect();
+                    // Selected games that Steam did not report in the library
+                    // stay searchable, so they can be found and removed too.
+                    for game in &draft.games {
+                        if !detail
+                            .owned_games
+                            .iter()
+                            .any(|owned| owned.app_id == game.app_id)
+                            && matches(game)
+                        {
+                            filtered.push(game.clone());
+                        }
+                    }
+                    filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                filtered.len().min(150),
+                                filtered.len()
+                            ))
+                            .size(10.0)
+                            .color(muted(ui)),
+                        );
+                        if !query.is_empty()
+                            && ui
+                                .small_button(strings.pick(
+                                    "Add all results",
+                                    "Tüm sonuçları ekle",
+                                    "Добавить все",
+                                ))
+                                .clicked()
+                        {
+                            for game in &filtered {
+                                if !draft.games.iter().any(|g| g.app_id == game.app_id) {
+                                    draft.games.push((*game).clone());
+                                }
+                            }
+                            draft.dirty = true;
+                        }
+                    });
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("detail_owned_games")
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for game in filtered.iter().take(150) {
+                                let in_boost = draft.games.iter().any(|g| g.app_id == game.app_id);
+                                ui.horizontal_wrapped(|ui| {
+                                    let label = if in_boost {
+                                        strings.pick("Remove", "Kaldır", "Убрать")
+                                    } else {
+                                        strings.pick("Add", "Ekle", "Добавить")
+                                    };
+                                    if ui.small_button(label).clicked() {
+                                        if in_boost {
+                                            draft.games.retain(|g| g.app_id != game.app_id);
+                                        } else {
+                                            draft.games.push((*game).clone());
+                                        }
+                                        draft.dirty = true;
+                                    }
+                                    ui.label(RichText::new(&game.name).size(11.0));
+                                    ui.label(
+                                        RichText::new(format!("#{}", game.app_id))
+                                            .size(9.5)
+                                            .color(muted(ui)),
+                                    );
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Search the Steam Store",
+                        "Steam Mağazasında ara",
+                        "Поиск в Steam Store",
+                    ))
+                    .size(11.0)
+                    .strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.store_search)
+                            .hint_text(strings.pick(
+                                "Game name (e.g. Rust, Witcher)...",
+                                "Oyun adı (örn. Rust, Witcher)...",
+                                "Название игры (напр. Rust, Witcher)...",
+                            ))
+                            .desired_width(f32::INFINITY),
+                    );
+                    let searching = self.store_searching.load(Ordering::Relaxed);
+                    let label = if searching {
+                        strings.pick("Searching...", "Aranıyor...", "Поиск...")
+                    } else {
+                        strings.pick("Search", "Ara", "Найти")
+                    };
+                    if ui
+                        .add_enabled(
+                            !searching && !self.store_search.trim().is_empty(),
+                            egui::Button::new(label).small(),
+                        )
+                        .clicked()
+                    {
+                        start_store_search(
+                            self.store_search.trim().to_string(),
+                            Arc::clone(&self.store_results),
+                            Arc::clone(&self.store_searching),
+                            ui.ctx().clone(),
+                        );
+                    }
+                    if searching {
+                        ui.spinner();
+                    }
+                });
+
+                let store_results = self
+                    .store_results
+                    .lock()
+                    .map(|results| results.clone())
+                    .unwrap_or_default();
+                if !store_results.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("detail_store_results")
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (app_id, name) in store_results.iter().take(12) {
+                                let added = draft.games.iter().any(|game| game.app_id == *app_id);
+                                ui.horizontal_wrapped(|ui| {
+                                    if added {
+                                        ui.label(
+                                            RichText::new(strings.pick(
+                                                "Added",
+                                                "Eklendi",
+                                                "Добавлено",
+                                            ))
+                                            .size(10.0)
+                                            .color(theme::success(ui)),
+                                        );
+                                    } else if ui
+                                        .small_button(strings.pick("Add", "Ekle", "Добавить"))
+                                        .clicked()
+                                    {
+                                        draft.games.push(GameEntry::new(*app_id, name.clone()));
+                                        draft.dirty = true;
+                                    }
+                                    ui.label(RichText::new(name).size(11.0));
+                                    ui.label(
+                                        RichText::new(format!("#{app_id}"))
+                                            .size(9.5)
+                                            .color(muted(ui)),
+                                    );
+                                });
+                            }
+                        });
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Add via AppID",
+                        "AppID ile ekle",
+                        "Добавить по AppID",
+                    ))
+                    .size(10.5)
+                    .color(muted(ui)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_appid)
+                            .hint_text("AppID")
+                            .desired_width(80.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_name)
+                            .hint_text(strings.pick("Game name", "Oyun adı", "Название игры"))
+                            .desired_width(140.0),
+                    );
+                    if ui
+                        .small_button(strings.pick("Add", "Ekle", "Добавить"))
+                        .clicked()
+                    {
+                        if let Ok(app_id) = self.manual_appid.trim().parse::<u32>() {
+                            if !draft.games.iter().any(|game| game.app_id == app_id) {
+                                let name = if self.manual_name.trim().is_empty() {
+                                    format!("AppID {app_id}")
+                                } else {
+                                    self.manual_name.trim().to_string()
+                                };
+                                draft.games.push(GameEntry::new(app_id, name));
+                                draft.dirty = true;
+                            }
+                            self.manual_appid.clear();
+                            self.manual_name.clear();
+                        }
+                    }
+                });
+            },
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            if action_button(
+                ui,
+                strings.pick("Save", "Kaydet", "Сохранить"),
+                theme::success(ui),
+            ) {
+                save_requested = true;
+            }
+            if ui.button(strings.btn_cancel).clicked() {
+                go_back = true;
+            }
+        });
+        ui.add_space(8.0);
+
+        self.detail_draft = Some(draft);
+
+        if refresh_library {
+            crate::refresh_owned_games(id);
+            push_log(
+                &self.log,
+                strings.pick(
+                    "Loading the Steam library...",
+                    "Steam kütüphanesi yükleniyor...",
+                    "Загрузка библиотеки Steam...",
+                ),
+            );
+        }
+
+        if go_back {
+            self.selected_account = None;
+            self.detail_draft = None;
+            return;
+        }
+
+        if save_requested {
+            if let Some(draft) = self.detail_draft.as_ref() {
+                match crate::save_account_presence(
+                    draft.id,
+                    draft.custom_title.trim().to_string(),
+                    draft.persona_state,
+                    draft.games.clone(),
+                ) {
+                    Ok(()) => {
+                        if let Some(draft) = self.detail_draft.as_mut() {
+                            draft.dirty = false;
+                        }
+                        push_log(
+                            &self.log,
+                            strings.pick(
+                                "Account settings saved.",
+                                "Hesap ayarları kaydedildi.",
+                                "Настройки аккаунта сохранены.",
+                            ),
+                        );
+                    }
+                    Err(error) => push_log(
+                        &self.log,
+                        format!(
+                            "{}{error}",
+                            strings.pick(
+                                "Save error: ",
+                                "Kaydetme hatası: ",
+                                "Ошибка сохранения: "
+                            )
+                        ),
+                    ),
+                }
+            }
         }
     }
 
@@ -590,80 +1222,417 @@ impl App {
 
     fn inventory_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
         let accounts = crate::account_views();
-        let busy = crate::busy_state().inventory;
-        let mut action: Option<Action> = None;
+        let busy = crate::busy_state();
+        let currency = self.settings.display_currency;
 
-        ui.label(RichText::new(strings.inventory_title).size(20.0).strong());
+        let page_title = strings.pick("Inventory", "Envanter", "Инвентарь");
+        ui.label(RichText::new(page_title).size(20.0).strong());
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let label = if busy {
-                strings.pick("Refreshing...", "Yenileniyor...", "Обновление...")
-            } else {
-                strings.btn_refresh_inventory
-            };
-            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                action = Some(Action::RefreshInventory);
-            }
-            if busy {
-                ui.spinner();
-            }
-        });
 
-        ui.add_space(8.0);
-        section(ui, "inventory", "▣", strings.inventory_title, true, |ui| {
-            if accounts.is_empty() {
+        if accounts.is_empty() {
+            section(ui, "inventory", "▣", page_title, true, |ui| {
                 ui.label(RichText::new(strings.no_accounts).strong());
                 ui.label(
                     RichText::new(strings.no_accounts_hint)
                         .size(11.0)
                         .color(muted(ui)),
                 );
-            }
+            });
+            return;
+        }
+
+        let selected_id = self
+            .inventory_account
+            .filter(|id| accounts.iter().any(|account| account.id == *id))
+            .unwrap_or(accounts[0].id);
+        self.inventory_account = Some(selected_id);
+
+        let selected_account = accounts.iter().find(|account| account.id == selected_id);
+        let steam_id = selected_account
+            .map(|account| account.steam_id)
+            .unwrap_or(0);
+        let selected_name = selected_account
+            .map(|account| account.username.clone())
+            .unwrap_or_default();
+
+        ui.horizontal_wrapped(|ui| {
             for account in &accounts {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&account.username).strong());
-                    if let Some(last) = &account.last_checked {
-                        ui.label(
-                            RichText::new(format!("· {last}"))
-                                .size(10.0)
-                                .color(muted(ui)),
-                        );
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let total = account.total_items.unwrap_or(0);
-                    let cards = account.card_count.unwrap_or(0);
-                    let cs2 = account.cs2_items.unwrap_or(0);
-                    let tf2 = account.tf2_items.unwrap_or(0);
-                    let accent = accent(ui);
-                    ui.add(Chip {
-                        icon: "▣",
-                        text: &total.to_string(),
-                        color: theme::warning(ui),
-                    });
-                    ui.add(Chip {
-                        icon: "♦",
-                        text: &cards.to_string(),
-                        color: theme::danger(ui),
-                    });
-                    ui.add(Chip {
-                        icon: "CS2",
-                        text: &cs2.to_string(),
-                        color: accent,
-                    });
-                    ui.add(Chip {
-                        icon: "TF2",
-                        text: &tf2.to_string(),
-                        color: theme::success(ui),
-                    });
-                });
-                ui.add_space(6.0);
+                let selected = account.id == selected_id;
+                if ui.selectable_label(selected, &account.username).clicked() && !selected {
+                    self.inventory_account = Some(account.id);
+                    self.inventory_game = None;
+                }
             }
         });
 
-        if let Some(action) = action {
-            self.run_action(action, ui.ctx());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let label = if busy.items {
+                strings.pick("Refreshing...", "Yenileniyor...", "Обновление...")
+            } else {
+                strings.btn_refresh_inventory
+            };
+            if ui
+                .add_enabled(!busy.items && steam_id > 0, egui::Button::new(label))
+                .clicked()
+            {
+                crate::refresh_account_inventory(selected_id);
+                push_log(
+                    &self.log,
+                    format!(
+                        "{}{selected_name}",
+                        strings.pick(
+                            "Inventory refresh started: ",
+                            "Envanter yenilemesi başlatıldı: ",
+                            "Обновление инвентаря запущено: "
+                        )
+                    ),
+                );
+            }
+            if busy.items {
+                ui.spinner();
+            }
+            if let Some((done, total)) = supbooster_core::inventory::get_price_refresh_progress() {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {done}/{total}",
+                        strings.pick("Prices", "Fiyatlar", "Цены")
+                    ))
+                    .size(10.5)
+                    .color(theme::warning(ui)),
+                );
+            }
+        });
+        if let Some(minutes) = supbooster_core::inventory::market_rate_limit_minutes_remaining() {
+            ui.label(
+                RichText::new(format!(
+                    "{} {minutes} min",
+                    strings.pick(
+                        "Steam Market rate limit:",
+                        "Steam Market sınırı:",
+                        "Лимит Steam Market:"
+                    )
+                ))
+                .size(10.0)
+                .color(theme::danger(ui)),
+            );
         }
+
+        if let Some(account) = accounts.iter().find(|account| account.id == selected_id) {
+            if let Some(last) = &account.last_checked {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {last}",
+                        strings.pick("Last check:", "Son kontrol:", "Проверено:")
+                    ))
+                    .size(10.0)
+                    .color(muted(ui)),
+                );
+            }
+        }
+
+        let items = crate::inventory_items(steam_id);
+        let marketable_count = items.iter().filter(|item| item.marketable).count();
+        let cards_count = items.iter().filter(|item| item.app_id == 753).count();
+        let items_unit = strings.pick("items", "eşya", "предм.");
+        let mut games: Vec<String> = items
+            .iter()
+            .map(|item| item.game_name.trim().to_string())
+            .filter(|game| !game.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        games.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        if let Some(selected) = &self.inventory_game {
+            if !games.iter().any(|game| game == selected) {
+                self.inventory_game = None;
+            }
+        }
+
+        ui.add_space(6.0);
+        section(
+            ui,
+            "inventory_items",
+            "▣",
+            strings.pick("Items", "Eşyalar", "Предметы"),
+            true,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let filters = [
+                        (
+                            InventoryFilter::All,
+                            format!("{} ({})", strings.pick("All", "Tümü", "Все"), items.len()),
+                        ),
+                        (
+                            InventoryFilter::Cards,
+                            format!(
+                                "{} ({})",
+                                strings.pick("Cards", "Kartlar", "Карты"),
+                                cards_count
+                            ),
+                        ),
+                        (
+                            InventoryFilter::Marketable,
+                            format!(
+                                "{} ({})",
+                                strings.pick("Marketable", "Satılabilir", "Продаваемые"),
+                                marketable_count
+                            ),
+                        ),
+                    ];
+                    for (filter, text) in filters {
+                        if ui
+                            .selectable_label(self.inventory_filter == filter, text)
+                            .clicked()
+                        {
+                            self.inventory_filter = filter;
+                        }
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.inventory_search)
+                            .hint_text(strings.pick(
+                                "Search item, game or market name...",
+                                "Eşya, oyun veya market adı ara...",
+                                "Поиск предмета, игры или рынка...",
+                            ))
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+
+                let all_games_label = strings.pick("All games", "Tüm oyunlar", "Все игры");
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("inventory_game_filter")
+                        .width(150.0)
+                        .selected_text(self.inventory_game.as_deref().unwrap_or(all_games_label))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.inventory_game, None, all_games_label);
+                            for game in &games {
+                                ui.selectable_value(
+                                    &mut self.inventory_game,
+                                    Some(game.clone()),
+                                    game,
+                                );
+                            }
+                        });
+
+                    let sort_label = |sort: InventorySort| -> &str {
+                        match sort {
+                            InventorySort::GameAsc => {
+                                strings.pick("Game (A-Z)", "Oyun (A-Z)", "Игра (А-Я)")
+                            }
+                            InventorySort::NameAsc => {
+                                strings.pick("Name (A-Z)", "İsim (A-Z)", "Название (А-Я)")
+                            }
+                            InventorySort::PriceDesc => strings.pick(
+                                "Price (High-Low)",
+                                "Fiyat (Yüksek-Düşük)",
+                                "Цена (по убыванию)",
+                            ),
+                            InventorySort::PriceAsc => strings.pick(
+                                "Price (Low-High)",
+                                "Fiyat (Düşük-Yüksek)",
+                                "Цена (по возрастанию)",
+                            ),
+                            InventorySort::AmountDesc => {
+                                strings.pick("Amount", "Miktar", "Количество")
+                            }
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("inventory_sort_combo")
+                        .width(140.0)
+                        .selected_text(sort_label(self.inventory_sort))
+                        .show_ui(ui, |ui| {
+                            for option in [
+                                InventorySort::GameAsc,
+                                InventorySort::NameAsc,
+                                InventorySort::PriceDesc,
+                                InventorySort::PriceAsc,
+                                InventorySort::AmountDesc,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.inventory_sort,
+                                    option,
+                                    sort_label(option),
+                                );
+                            }
+                        });
+                });
+
+                if items.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "No cached inventory items yet. Tap Refresh to load the account inventory.",
+                            "Henüz önbellekte eşya yok. Envanteri yüklemek için Yenile'ye dokunun.",
+                            "В кэше нет предметов. Нажмите «Обновить», чтобы загрузить инвентарь.",
+                        ))
+                        .size(11.0)
+                        .color(muted(ui)),
+                    );
+                    return;
+                }
+
+                let query = self.inventory_search.trim().to_lowercase();
+                let game_filter = self.inventory_game.clone();
+                let filter = self.inventory_filter;
+                let mut filtered: Vec<&InventoryItem> = items
+                    .iter()
+                    .filter(|item| {
+                        let matches_filter = match filter {
+                            InventoryFilter::All => true,
+                            InventoryFilter::Cards => item.app_id == 753,
+                            InventoryFilter::Marketable => item.marketable,
+                        };
+                        let matches_game = game_filter
+                            .as_ref()
+                            .map(|game| &item.game_name == game)
+                            .unwrap_or(true);
+                        let matches_query = query.is_empty()
+                            || item.name.to_lowercase().contains(&query)
+                            || item.market_hash_name.to_lowercase().contains(&query)
+                            || item.game_name.to_lowercase().contains(&query);
+                        matches_filter && matches_game && matches_query
+                    })
+                    .collect();
+
+                match self.inventory_sort {
+                    InventorySort::GameAsc => filtered.sort_by(|a, b| {
+                        a.game_name
+                            .to_lowercase()
+                            .cmp(&b.game_name.to_lowercase())
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }),
+                    InventorySort::NameAsc => {
+                        filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }
+                    InventorySort::PriceDesc => filtered.sort_by(|a, b| {
+                        b.market_price
+                            .unwrap_or(0.0)
+                            .partial_cmp(&a.market_price.unwrap_or(0.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }),
+                    InventorySort::PriceAsc => filtered.sort_by(|a, b| {
+                        a.market_price
+                            .unwrap_or(0.0)
+                            .partial_cmp(&b.market_price.unwrap_or(0.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }),
+                    InventorySort::AmountDesc => filtered.sort_by(|a, b| b.amount.cmp(&a.amount)),
+                }
+
+                let total_value: f64 = filtered.iter().filter_map(|item| item.market_price).sum();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} · {} {}",
+                            filtered.len(),
+                            items_unit,
+                            marketable_count,
+                            strings.pick("marketable", "satılabilir", "продаётся")
+                        ))
+                        .size(10.5)
+                        .color(muted(ui)),
+                    );
+                    if total_value > 0.0 {
+                        ui.label(
+                            RichText::new(format!("≈ {}", currency.format_usd(total_value)))
+                                .size(10.5)
+                                .color(theme::success(ui)),
+                        );
+                    }
+                });
+
+                if filtered.is_empty() {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "No items match the current filters.",
+                            "Mevcut filtrelerle eşleşen eşya yok.",
+                            "Нет предметов по текущим фильтрам.",
+                        ))
+                        .size(11.0)
+                        .color(muted(ui)),
+                    );
+                    return;
+                }
+
+                let shown = filtered.len().min(120);
+                ui.label(
+                    RichText::new(format!("{shown} / {}", filtered.len()))
+                        .size(9.5)
+                        .color(muted(ui)),
+                );
+                let mut last_game = String::new();
+                for item in filtered.iter().take(shown) {
+                    if self.inventory_sort == InventorySort::GameAsc && item.game_name != last_game
+                    {
+                        last_game = item.game_name.clone();
+                        let count = filtered
+                            .iter()
+                            .filter(|other| other.game_name == last_game)
+                            .count();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{}  ({count})", last_game))
+                                .size(11.0)
+                                .strong()
+                                .color(accent(ui)),
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&item.name).size(11.0));
+                        if item.amount > 1 {
+                            ui.label(
+                                RichText::new(format!("×{}", item.amount))
+                                    .size(10.5)
+                                    .color(theme::warning(ui)),
+                            );
+                        }
+                        if item.marketable {
+                            ui.label(
+                                RichText::new(strings.pick(
+                                    "marketable",
+                                    "satılabilir",
+                                    "продаётся",
+                                ))
+                                .size(9.5)
+                                .color(theme::success(ui)),
+                            );
+                        }
+                        if item.tradable {
+                            ui.label(
+                                RichText::new(strings.pick("tradable", "takas", "обмен"))
+                                    .size(9.5)
+                                    .color(accent(ui)),
+                            );
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} · #{}", item.game_name, item.app_id))
+                                .size(9.5)
+                                .color(muted(ui)),
+                        );
+                        if let Some(price) = item.market_price {
+                            ui.label(
+                                RichText::new(currency.format_usd(price))
+                                    .size(10.0)
+                                    .color(theme::success(ui)),
+                            );
+                        }
+                        if let Some(net) = item.user_receives {
+                            ui.label(
+                                RichText::new(format!("net {}", currency.format_usd(net)))
+                                    .size(9.5)
+                                    .color(muted(ui)),
+                            );
+                        }
+                    });
+                }
+            },
+        );
     }
 
     fn trade_tab(&mut self, ui: &mut egui::Ui, strings: &Strings) {
@@ -1040,6 +2009,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 egui::ScrollArea::vertical()
+                    .id_salt(("supboost_scroll", self.tab, self.selected_account))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1065,6 +2035,53 @@ impl eframe::App for App {
             self.settings_dirty_at = None;
         }
     }
+}
+
+fn start_store_search(
+    query: String,
+    results: Arc<Mutex<Vec<(u32, String)>>>,
+    busy: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    busy.store(true, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = runtime {
+            let raw = runtime.block_on(supbooster_core::telegram::search_steam_games(&query));
+            let mut mapped = Vec::new();
+            for value in raw {
+                if let (Some(app_id), Some(name)) = (
+                    value.get("app_id").and_then(|id| id.as_u64()),
+                    value.get("name").and_then(|name| name.as_str()),
+                ) {
+                    mapped.push((app_id as u32, name.to_string()));
+                }
+            }
+            if let Ok(mut guard) = results.lock() {
+                *guard = mapped;
+            }
+        }
+        busy.store(false, Ordering::SeqCst);
+        ctx.request_repaint();
+    });
+}
+
+fn persona_label(strings: &Strings, persona: PersonaState) -> &'static str {
+    match persona {
+        PersonaState::Online => strings.pick("Online", "Çevrimiçi", "В сети"),
+        PersonaState::Invisible => strings.pick("Invisible", "Görünmez", "Невидимый"),
+        PersonaState::Away => strings.pick("Away", "Uzakta", "Отошёл"),
+        PersonaState::Busy => strings.pick("Busy", "Meşgul", "Занят"),
+    }
+}
+
+fn append_tag(title: &mut String, tag: &str) {
+    if !title.is_empty() && !title.ends_with(' ') {
+        title.push(' ');
+    }
+    title.push_str(tag);
 }
 
 fn accent(ui: &egui::Ui) -> Color32 {
@@ -1289,9 +2306,9 @@ fn section(
     ui.add_space(8.0);
 }
 
-fn account_card(ui: &mut egui::Ui, account: &crate::AccountRow, strings: &Strings) {
+fn account_card(ui: &mut egui::Ui, account: &crate::AccountRow, strings: &Strings) -> bool {
     let color = status_color(ui, &account.status);
-    egui::Frame::none()
+    let inner = egui::Frame::none()
         .fill(theme::card_fill(ui.ctx()))
         .stroke(Stroke::new(
             1.0_f32,
@@ -1310,6 +2327,7 @@ fn account_card(ui: &mut egui::Ui, account: &crate::AccountRow, strings: &String
                         .size(11.0)
                         .color(color),
                 );
+                ui.label(RichText::new("›").size(15.0).color(muted(ui)));
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -1342,12 +2360,21 @@ fn account_card(ui: &mut egui::Ui, account: &crate::AccountRow, strings: &String
                 }
             });
         });
+
+    let response = ui
+        .interact(
+            inner.response.rect,
+            egui::Id::new(("supboost.account_card", account.id)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.clicked()
 }
 
 fn color_row(ui: &mut egui::Ui, label: &str, color: &mut [u8; 3]) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(label).size(11.5));
+        ui.label(RichText::new(label).size(11.0));
         if egui::color_picker::color_edit_button_srgb(ui, color).changed() {
             changed = true;
         }

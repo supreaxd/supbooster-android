@@ -124,7 +124,9 @@ $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.21.102-hotspot'
 ```
 
 The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
-Version is `1.5.1` (`versionCode` 10501), matching the desktop release.
+Version is `1.5.2` (`versionCode` 10502). It adds the account detail page,
+Steam library/store search, the full inventory view and editable presence tags
+on top of the desktop 1.5.1 parity release.
 
 ### Release build and signing
 

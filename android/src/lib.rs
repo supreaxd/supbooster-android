@@ -107,6 +107,7 @@ impl ServiceController {
 }
 
 pub(crate) struct AccountRow {
+    pub id: u64,
     pub steam_id: u64,
     pub username: String,
     pub status: String,
@@ -118,10 +119,25 @@ pub(crate) struct AccountRow {
     pub last_checked: Option<String>,
 }
 
+/// Everything the account detail page needs. The editable fields are copied
+/// into a local draft by the UI, so worker updates never overwrite an edit in
+/// progress.
+pub(crate) struct AccountDetail {
+    pub steam_id: u64,
+    pub username: String,
+    pub status: String,
+    pub hours_boosted: f64,
+    pub custom_title: String,
+    pub persona_state: supbooster_core::data::PersonaState,
+    pub games: Vec<supbooster_core::data::GameEntry>,
+    pub owned_games: Vec<supbooster_core::data::GameEntry>,
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct BusyState {
-    pub inventory: bool,
     pub drops: bool,
+    pub items: bool,
+    pub games: bool,
 }
 
 pub(crate) fn service_status() -> String {
@@ -141,6 +157,7 @@ pub(crate) fn account_views() -> Vec<AccountRow> {
         service::account_views()
             .into_iter()
             .map(|account| AccountRow {
+                id: account.id,
                 steam_id: account.steam_id,
                 username: account.username,
                 status: account.status,
@@ -157,6 +174,64 @@ pub(crate) fn account_views() -> Vec<AccountRow> {
     {
         Vec::new()
     }
+}
+
+pub(crate) fn account_detail(id: u64) -> Option<AccountDetail> {
+    #[cfg(target_os = "android")]
+    {
+        service::account_detail(id)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+pub(crate) fn save_account_presence(
+    id: u64,
+    custom_title: String,
+    persona_state: supbooster_core::data::PersonaState,
+    games: Vec<supbooster_core::data::GameEntry>,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        service::save_account_presence(id, custom_title, persona_state, games)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (id, custom_title, persona_state, games);
+        Err("Android only".to_string())
+    }
+}
+
+pub(crate) fn refresh_owned_games(id: u64) {
+    #[cfg(target_os = "android")]
+    {
+        service::refresh_owned_games(id);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+    }
+}
+
+pub(crate) fn refresh_account_inventory(id: u64) {
+    #[cfg(target_os = "android")]
+    {
+        service::refresh_account_inventory(id);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = id;
+    }
+}
+
+pub(crate) fn inventory_items(steam_id: u64) -> Vec<supbooster_core::data::InventoryItem> {
+    if steam_id == 0 {
+        return Vec::new();
+    }
+    supbooster_core::inventory::get_cached_detailed_inventory(steam_id)
 }
 
 pub(crate) fn active_drops(steam_id: u64) -> Vec<ActiveDropGame> {
@@ -220,7 +295,12 @@ pub(crate) fn busy_state() -> BusyState {
     #[cfg(target_os = "android")]
     {
         let (inventory, drops) = service::busy();
-        BusyState { inventory, drops }
+        let _ = inventory;
+        BusyState {
+            drops,
+            items: service::busy_items(),
+            games: service::busy_games(),
+        }
     }
     #[cfg(not(target_os = "android"))]
     {

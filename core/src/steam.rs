@@ -133,6 +133,13 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     result
 }
 
+/// Renders the presence title template for the UI preview without sending it
+/// to Steam. Supports `(hours)`, `(games)`, `{time}`, `{date}` and their
+/// `[...]` / `{...}` variants.
+pub fn preview_dynamic_title(template: &str, hours: f64, games_count: usize) -> String {
+    format_dynamic_title(template, hours, games_count)
+}
+
 fn format_dynamic_title(template: &str, hours: f64, games_count: usize) -> String {
     let now = Local::now();
     let hours_str = format!("{:.1}", hours);

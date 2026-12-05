@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use supbooster_core::data::{Account, AccountStatus, AppConfig, AppSettings};
+use supbooster_core::data::{
+    Account, AccountStatus, AppConfig, AppSettings, GameEntry, PersonaState,
+};
 use supbooster_core::{discord, logger, paths, steam, telegram};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -12,6 +14,13 @@ static FILES_DIR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static UI_SETTINGS: OnceLock<Mutex<Option<AppSettings>>> = OnceLock::new();
 static BUSY_INVENTORY: AtomicBool = AtomicBool::new(false);
 static BUSY_DROPS: AtomicBool = AtomicBool::new(false);
+static BUSY_ITEMS: AtomicBool = AtomicBool::new(false);
+static BUSY_GAMES: AtomicBool = AtomicBool::new(false);
+static CONFIG_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn config_write_lock() -> &'static Mutex<()> {
+    CONFIG_WRITE.get_or_init(|| Mutex::new(()))
+}
 
 fn accounts() -> &'static Mutex<Vec<Arc<Mutex<Account>>>> {
     ACCOUNTS.get_or_init(|| Mutex::new(Vec::new()))
@@ -205,6 +214,7 @@ fn config_is_readable() -> bool {
 
 /// Persists dashboard settings without touching the in-memory account state.
 pub fn save_ui_settings(settings: &AppSettings) -> Result<(), String> {
+    let _guard = config_write_lock().lock().unwrap();
     let mut config = AppConfig::load();
     config.settings = settings.clone();
     config.save();
@@ -360,6 +370,7 @@ pub fn status() -> String {
 
 /// A UI-friendly snapshot of one account.
 pub struct AccountView {
+    pub id: u64,
     pub steam_id: u64,
     pub username: String,
     pub status: String,
@@ -385,6 +396,7 @@ pub fn account_views() -> Vec<AccountView> {
             let account = account.lock().unwrap();
             let inventory = supbooster_core::inventory::get_account_inventory(account.steam_id);
             AccountView {
+                id: account.id,
                 steam_id: account.steam_id,
                 username: account.username.clone(),
                 status: status_label(&account.status),
@@ -412,4 +424,233 @@ fn status_label(status: &AccountStatus) -> String {
         } => format!("yeniden bağlanıyor ({attempt}, {retry_in_secs}s)"),
         AccountStatus::Error(error) => format!("hata: {error}"),
     }
+}
+
+fn account_arc(id: u64) -> Option<Arc<Mutex<Account>>> {
+    let runtime_accounts = accounts().lock().ok()?.clone();
+    for account in runtime_accounts {
+        let matches = account.lock().map(|a| a.id == id).unwrap_or(false);
+        if matches {
+            return Some(account);
+        }
+    }
+    None
+}
+
+/// Full account snapshot for the account detail page.
+pub fn account_detail(id: u64) -> Option<crate::AccountDetail> {
+    let account = account_arc(id)?;
+    let account = account.lock().ok()?;
+    let mut owned_games = account.owned_games.clone();
+    if owned_games.is_empty() && account.steam_id > 0 {
+        owned_games = supbooster_core::inventory::get_cached_owned_games(account.steam_id);
+    }
+    Some(crate::AccountDetail {
+        steam_id: account.steam_id,
+        username: account.username.clone(),
+        status: status_label(&account.status),
+        hours_boosted: account.hours_boosted,
+        custom_title: account.custom_title.clone(),
+        persona_state: account.persona_state,
+        games: account.games.clone(),
+        owned_games,
+    })
+}
+
+/// Writes the edited presence/game list into the live worker, persists the
+/// account and hot-reloads the Steam presence of a running session.
+pub fn save_account_presence(
+    id: u64,
+    custom_title: String,
+    persona_state: PersonaState,
+    games: Vec<GameEntry>,
+) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let snapshot = {
+        let mut live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        live.custom_title = custom_title.clone();
+        live.persona_state = persona_state;
+        live.games = games.clone();
+        live.clone()
+    };
+
+    persist_account(snapshot.clone())?;
+    steam::update_presence(
+        id,
+        games,
+        custom_title,
+        persona_state,
+        snapshot.afk_reply_custom,
+    );
+    logger::log_info(&format!(
+        "Saved account settings for {} ({} games)",
+        snapshot.username,
+        snapshot.games.len()
+    ));
+    Ok(())
+}
+
+/// Persists one runtime account into `booster_config.json` without touching the
+/// other accounts or the UI settings already on disk.
+fn persist_account(account: Account) -> Result<(), String> {
+    let _guard = config_write_lock().lock().unwrap();
+    let mut config = AppConfig::load();
+    match config.accounts.iter_mut().find(|a| a.id == account.id) {
+        Some(slot) => *slot = account,
+        None => config.accounts.push(account),
+    }
+    config.save();
+
+    #[cfg(target_os = "android")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            AppConfig::config_path(),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
+    let _ = std::fs::remove_file(AppConfig::config_path().with_extension("bak"));
+    Ok(())
+}
+
+/// Loads the Steam library (badges pages) for one account in the background.
+pub fn refresh_owned_games(id: u64) {
+    if BUSY_GAMES.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let Some(account) = account_arc(id) else {
+        BUSY_GAMES.store(false, Ordering::SeqCst);
+        return;
+    };
+    let (steam_id, proxy, username) = {
+        let account = account.lock().unwrap();
+        (
+            account.steam_id,
+            account.proxy.clone(),
+            account.username.clone(),
+        )
+    };
+    if steam_id == 0 {
+        BUSY_GAMES.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = runtime {
+            let games = runtime.block_on(
+                supbooster_core::inventory::fetch_account_owned_games_force(steam_id, proxy),
+            );
+            if !games.is_empty() {
+                let snapshot = {
+                    let mut live = account.lock().unwrap();
+                    live.owned_games = games;
+                    live.clone()
+                };
+                if let Err(error) = persist_account(snapshot) {
+                    logger::log_warn(&format!("Could not save the game library: {error}"));
+                }
+                logger::log_success(&format!(
+                    "[{username}] Loaded {} owned games.",
+                    snapshot_games(&account)
+                ));
+            } else {
+                logger::log_warn(&format!(
+                    "[{username}] Steam returned no owned games (library may be private)."
+                ));
+            }
+        }
+        BUSY_GAMES.store(false, Ordering::SeqCst);
+    });
+}
+
+fn snapshot_games(account: &Arc<Mutex<Account>>) -> usize {
+    account
+        .lock()
+        .map(|account| account.owned_games.len())
+        .unwrap_or(0)
+}
+
+/// Fetches the detailed Steam inventory (cards, CS2, TF2) plus prices for one
+/// account. The item list lands in the cache before the slower price pass.
+pub fn refresh_account_inventory(id: u64) {
+    if BUSY_ITEMS.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let Some(account) = account_arc(id) else {
+        BUSY_ITEMS.store(false, Ordering::SeqCst);
+        return;
+    };
+    let (username, steam_id, proxy) = {
+        let account = account.lock().unwrap();
+        (
+            account.username.clone(),
+            account.steam_id,
+            account.proxy.clone(),
+        )
+    };
+    if steam_id == 0 {
+        BUSY_ITEMS.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = runtime {
+            runtime.block_on(async {
+                let _ = supbooster_core::inventory::check_inventory_tracker(
+                    username.clone(),
+                    steam_id,
+                    proxy.clone(),
+                )
+                .await;
+
+                let items = supbooster_core::inventory::fetch_detailed_inventory(
+                    steam_id,
+                    proxy.clone(),
+                )
+                .await;
+                if items.is_empty() {
+                    logger::log_warn(&format!(
+                        "[{username}] Detailed inventory is empty (private inventory or rate limit)."
+                    ));
+                } else {
+                    logger::log_success(&format!(
+                        "[{username}] Loaded {} detailed inventory items.",
+                        items.len()
+                    ));
+                }
+
+                // The item list is usable now; the price pass runs behind it.
+                BUSY_ITEMS.store(false, Ordering::SeqCst);
+
+                // Keep this runtime alive so the paced market-price task spawned
+                // by `fetch_detailed_inventory` can finish without being dropped.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+                while std::time::Instant::now() < deadline {
+                    if supbooster_core::inventory::get_price_refresh_progress().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            });
+        }
+        BUSY_ITEMS.store(false, Ordering::SeqCst);
+    });
+}
+
+pub fn busy_items() -> bool {
+    BUSY_ITEMS.load(Ordering::SeqCst)
+}
+
+pub fn busy_games() -> bool {
+    BUSY_GAMES.load(Ordering::SeqCst)
 }
