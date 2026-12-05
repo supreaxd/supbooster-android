@@ -24,6 +24,7 @@ public class MainActivity extends NativeActivity {
     private static final String TAG = "SupBoostMain";
     private static final int NOTIFICATION_PERMISSION_REQUEST = 1001;
     private static final int REQUEST_IMPORT_CONFIG = 2002;
+    private static final int REQUEST_EXPORT_CONFIG = 2003;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -95,6 +96,13 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /** Returns true when Android still restricts the app in the background. */
+    public static boolean isBatteryOptimized(Context context) {
+        PowerManager powerManager = (PowerManager) context.getSystemService(POWER_SERVICE);
+        return powerManager != null
+                && !powerManager.isIgnoringBatteryOptimizations(context.getPackageName());
+    }
+
     /** Called from the Rust dashboard through JNI. Opens the SAF picker. */
     public static void importConfig(Context context) {
         if (!(context instanceof android.app.Activity)) {
@@ -117,9 +125,63 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    /** Called from the Rust dashboard through JNI. Writes the config through SAF. */
+    public static void exportConfig(Context context) {
+        if (!(context instanceof android.app.Activity)) {
+            Log.e(TAG, "exportConfig requires an Activity context");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/json");
+        intent.putExtra(Intent.EXTRA_TITLE, "supboost-config.json");
+        try {
+            ((android.app.Activity) context)
+                    .startActivityForResult(intent, REQUEST_EXPORT_CONFIG);
+        } catch (Exception e) {
+            Log.e(TAG, "Unable to open the export picker", e);
+            BoosterService.nativeImportResult(
+                    false, "Kaydetme penceresi açılamadı: " + e.getMessage());
+        }
+    }
+
+    private void handleConfigExport(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            BoosterService.nativeImportResult(false, "Dışa aktarma iptal edildi.");
+            return;
+        }
+        File configFile = new File(new File(getFilesDir(), "config"), "booster_config.json");
+        if (!configFile.exists()) {
+            BoosterService.nativeImportResult(false, "Yapılandırma dosyası bulunamadı.");
+            return;
+        }
+        try (InputStream input = new java.io.FileInputStream(configFile);
+             java.io.OutputStream output =
+                     getContentResolver().openOutputStream(data.getData())) {
+            if (output == null) {
+                throw new IOException("Hedef dosya açılamadı");
+            }
+            byte[] chunk = new byte[8192];
+            int read;
+            while ((read = input.read(chunk)) != -1) {
+                output.write(chunk, 0, read);
+            }
+            output.flush();
+            BoosterService.nativeImportResult(true, "Yapılandırma dışa aktarıldı.");
+        } catch (Exception e) {
+            Log.e(TAG, "Config export failed", e);
+            BoosterService.nativeImportResult(
+                    false, "Dışa aktarma hatası: " + e.getMessage());
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_EXPORT_CONFIG) {
+            handleConfigExport(resultCode, data);
+            return;
+        }
         if (requestCode != REQUEST_IMPORT_CONFIG) {
             return;
         }

@@ -2,9 +2,9 @@
 
 //! Mobile theme engine.
 //!
-//! This is a compressed port of the desktop `ui/theme.rs`: same theme modes,
-//! presets and custom colors, but without the Windows glass plumbing. The
-//! phone build renders an opaque approximation of HyperGlass.
+//! This is a compressed port of the desktop `ui/theme.rs`: same presets and
+//! custom colors, but without the Windows glass plumbing. HyperGlass is kept in
+//! the config enum for compatibility and resolves to the dark theme.
 
 use eframe::egui::{self, Color32, Context, Rounding, Stroke, Ui, Visuals};
 use supbooster_core::data::{CustomThemeColors, ThemeMode};
@@ -45,35 +45,7 @@ pub fn apply(ctx: &Context, mode: ThemeMode, colors: &CustomThemeColors) {
 
     let mut visuals = match mode {
         ThemeMode::Light => Visuals::light(),
-        ThemeMode::HyperGlass => {
-            let mut v = Visuals::dark();
-            // Blend the configured surface towards black so the phone's opaque
-            // window still reads as dark glass.
-            let wash = 0.50 + f32::from(colors.hg_surface.min(100)) / 100.0 * 0.22;
-            let shade = |c: u8| (f32::from(c) * wash).round().clamp(0.0, 255.0) as u8;
-            v.panel_fill = Color32::from_rgb(
-                shade(colors.surface[0]),
-                shade(colors.surface[1]),
-                shade(colors.surface[2]),
-            );
-            v.window_fill = v.panel_fill;
-            v.extreme_bg_color = Color32::from_rgb(
-                shade(colors.surface[0]).saturating_sub(6),
-                shade(colors.surface[1]).saturating_sub(6),
-                shade(colors.surface[2]).saturating_sub(6),
-            );
-            v.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-            v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-            v.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
-            v.widgets.inactive.bg_stroke = Stroke::NONE;
-            v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
-            v.widgets.hovered.bg_stroke = Stroke::NONE;
-            v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 50);
-            v.widgets.active.bg_stroke = Stroke::NONE;
-            v.widgets.open.bg_stroke = Stroke::NONE;
-            v
-        }
-        ThemeMode::Dark | ThemeMode::System => Visuals::dark(),
+        ThemeMode::HyperGlass | ThemeMode::Dark | ThemeMode::System => Visuals::dark(),
     };
 
     if mode == ThemeMode::Light {
@@ -152,11 +124,7 @@ pub fn apply(ctx: &Context, mode: ThemeMode, colors: &CustomThemeColors) {
     visuals.selection.bg_fill = accent;
     visuals.selection.stroke = Stroke::new(1.0_f32, accent);
 
-    let radius = if mode == ThemeMode::HyperGlass {
-        10.0
-    } else {
-        8.0
-    };
+    let radius = 8.0;
     visuals.widgets.noninteractive.rounding = Rounding::same(radius);
     visuals.widgets.inactive.rounding = Rounding::same(radius);
     visuals.widgets.hovered.rounding = Rounding::same(radius);

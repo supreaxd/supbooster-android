@@ -143,6 +143,21 @@ pub fn init_discord_notifier(
     let _ = DISCORD_NOTIFIER.set(std::sync::Mutex::new(Some(notifier)));
 }
 
+/// Replaces the global notifier when settings change at runtime.
+pub fn update_discord_notifier(
+    webhook_url: String,
+    notify_cards: bool,
+    notify_errors: bool,
+    notify_status: bool,
+) {
+    let notifier = DiscordNotifier::new(webhook_url, notify_cards, notify_errors, notify_status);
+    if let Some(lock) = DISCORD_NOTIFIER.get() {
+        *lock.lock().unwrap() = Some(notifier);
+    } else {
+        let _ = DISCORD_NOTIFIER.set(std::sync::Mutex::new(Some(notifier)));
+    }
+}
+
 fn get_notifier_guard() -> Option<std::sync::MutexGuard<'static, Option<DiscordNotifier>>> {
     DISCORD_NOTIFIER.get().map(|m| m.lock().unwrap())
 }

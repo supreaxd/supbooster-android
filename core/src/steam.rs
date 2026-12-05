@@ -574,6 +574,12 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                 {
                     let mut a = acc_for_task.lock().unwrap();
                     a.owned_games = owned.clone();
+                    // Fresh accounts start with an empty list; adopt the whole
+                    // Steam library so boosting works right after login.
+                    if a.games.is_empty() && !owned.is_empty() {
+                        a.games = owned.clone();
+                        current_games = owned.clone();
+                    }
                 }
                 crate::inventory::store_owned_games_cache(my_steam_id, owned);
             }

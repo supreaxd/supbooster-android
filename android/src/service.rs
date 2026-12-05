@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use supbooster_core::data::{
     Account, AccountStatus, AppConfig, AppSettings, GameEntry, PersonaState,
 };
-use supbooster_core::{discord, logger, paths, steam, telegram};
+use supbooster_core::{account_health, discord, logger, paths, steam, telegram};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACCOUNTS: OnceLock<Mutex<Vec<Arc<Mutex<Account>>>>> = OnceLock::new();
@@ -232,7 +233,48 @@ pub fn save_ui_settings(settings: &AppSettings) -> Result<(), String> {
     if let Ok(mut cell) = ui_settings_cell().lock() {
         *cell = Some(settings.clone());
     }
+    // Keep the core global settings in sync so Telegram, Discord and the
+    // worker see the values saved from the phone UI.
+    supbooster_core::data::update_global_settings(settings);
+    // Apply notification settings immediately. Telegram's initializer is
+    // guarded by a running flag, so repeated calls are safe.
+    discord::update_discord_notifier(
+        settings.discord_webhook_url.clone(),
+        settings.discord_notify_cards,
+        settings.discord_notify_errors,
+        settings.discord_notify_status,
+    );
+    telegram::init_telegram_bot();
     Ok(())
+}
+
+/// Sends a Telegram test message using the saved token and chat id.
+pub fn send_telegram_test() {
+    let settings = ui_settings();
+    if !settings.telegram_enabled
+        || settings.telegram_bot_token.trim().is_empty()
+        || settings.telegram_chat_id.trim().is_empty()
+    {
+        logger::log_warn("Telegram test skipped: enable Telegram and fill token/chat id first");
+        return;
+    }
+    supbooster_core::data::update_global_settings(&settings);
+    telegram::send_telegram_alert("SupBoost test message ✅\nTelegram notifications are working.");
+    logger::log_info("Telegram test message queued");
+}
+
+/// Returns the newest log lines as `(level, message)` pairs.
+pub fn log_lines(limit: usize) -> Vec<(String, String)> {
+    let mut logs = logger::get_logs();
+    let start = logs.len().saturating_sub(limit);
+    logs.drain(..start)
+        .map(|entry| {
+            (
+                entry.level.badge().to_string(),
+                format!("{} {}", entry.timestamp, entry.message),
+            )
+        })
+        .collect()
 }
 
 /// Stops and starts the worker with the same files directory.
@@ -380,6 +422,10 @@ pub struct AccountView {
     pub cs2_items: Option<usize>,
     pub tf2_items: Option<usize>,
     pub last_checked: Option<String>,
+    pub vac_banned: bool,
+    pub trade_banned: bool,
+    pub limited_account: bool,
+    pub health_last_checked: Option<String>,
 }
 
 /// Returns a snapshot for the NativeActivity dashboard. The UI and the worker
@@ -406,6 +452,10 @@ pub fn account_views() -> Vec<AccountView> {
                 cs2_items: inventory.as_ref().map(|info| info.cs2_items),
                 tf2_items: inventory.as_ref().map(|info| info.tf2_items),
                 last_checked: inventory.as_ref().map(|info| info.last_checked.clone()),
+                vac_banned: account.vac_banned,
+                trade_banned: account.trade_banned,
+                limited_account: account.limited_account,
+                health_last_checked: account.health_last_checked.clone(),
             }
         })
         .collect()
@@ -454,6 +504,16 @@ pub fn account_detail(id: u64) -> Option<crate::AccountDetail> {
         persona_state: account.persona_state,
         games: account.games.clone(),
         owned_games,
+        proxy: account.proxy.clone().unwrap_or_default(),
+        backup_proxy: account.backup_proxy.clone().unwrap_or_default(),
+        preset_enabled: account.game_preset_enabled,
+        preset_games: account.preset_games.clone(),
+        preset_start_hour: account.preset_start_hour,
+        preset_end_hour: account.preset_end_hour,
+        vac_banned: account.vac_banned,
+        trade_banned: account.trade_banned,
+        limited_account: account.limited_account,
+        health_last_checked: account.health_last_checked.clone(),
     })
 }
 
@@ -653,4 +713,519 @@ pub fn busy_items() -> bool {
 
 pub fn busy_games() -> bool {
     BUSY_GAMES.load(Ordering::SeqCst)
+}
+
+fn next_account_id() -> u64 {
+    let mut candidate = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let existing: Vec<u64> = accounts()
+        .lock()
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| a.lock().ok().map(|a| a.id))
+                .collect()
+        })
+        .unwrap_or_default();
+    while existing.contains(&candidate) {
+        candidate += 1;
+    }
+    candidate
+}
+
+fn insert_account(mut account: Account) -> Result<u64, String> {
+    let id = account.id;
+    let username = account.username.clone();
+    // A new account starts with an empty game list: the worker fills it from
+    // the account's own Steam library on the first successful login.
+    account.games.clear();
+    persist_account(account.clone())?;
+
+    let arc = Arc::new(Mutex::new(account));
+    {
+        let mut list = accounts()
+            .lock()
+            .map_err(|_| "account list lock poisoned".to_string())?;
+        list.push(arc.clone());
+        telegram::update_accounts_for_bot(&list);
+    }
+    if RUNNING.load(Ordering::SeqCst) {
+        steam::start_boost(arc.clone());
+    }
+
+    // Persist the game list the worker discovers after the first login.
+    let watcher_user = username.clone();
+    std::thread::spawn(move || {
+        for _ in 0..90 {
+            std::thread::sleep(Duration::from_secs(2));
+            let snapshot = match arc.lock() {
+                Ok(live) => {
+                    if live.games.is_empty() {
+                        continue;
+                    }
+                    live.clone()
+                }
+                Err(_) => return,
+            };
+            if let Err(error) = persist_account(snapshot) {
+                logger::log_warn(&format!(
+                    "Could not save the game list for {watcher_user}: {error}"
+                ));
+            }
+            return;
+        }
+    });
+
+    logger::log_success(&format!("Added account {username} (ID: {id})"));
+    Ok(id)
+}
+
+/// Adds a username/password account and starts it when the worker is running.
+pub fn add_account(
+    username: &str,
+    password: &str,
+    shared_secret: Option<String>,
+    custom_title: Option<String>,
+) -> Result<u64, String> {
+    let username = username.trim();
+    if username.is_empty() {
+        return Err("Username cannot be empty".to_string());
+    }
+    if accounts()
+        .lock()
+        .map(|list| {
+            list.iter().any(|a| {
+                a.lock()
+                    .map(|a| a.username.eq_ignore_ascii_case(username))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+    {
+        return Err("This account is already added".to_string());
+    }
+
+    let mut account = Account::new(next_account_id());
+    account.username = username.to_string();
+    account.password = password.trim().to_string();
+    if let Some(secret) = shared_secret.filter(|secret| !secret.trim().is_empty()) {
+        account.shared_secret = Some(secret.trim().to_string());
+    }
+    if let Some(title) = custom_title.filter(|title| !title.trim().is_empty()) {
+        account.custom_title = title.trim().to_string();
+    }
+    insert_account(account)
+}
+
+/// Adds an account that was authenticated through the QR flow.
+pub fn add_account_with_token(username: &str, refresh_token: &str) -> Result<u64, String> {
+    let username = username.trim();
+    if username.is_empty() {
+        return Err("Steam did not return an account name".to_string());
+    }
+    if refresh_token.trim().is_empty() {
+        return Err("Steam did not return a session token".to_string());
+    }
+    if accounts()
+        .lock()
+        .map(|list| {
+            list.iter().any(|a| {
+                a.lock()
+                    .map(|a| a.username.eq_ignore_ascii_case(username))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+    {
+        return Err("This account is already added".to_string());
+    }
+
+    let mut account = Account::new(next_account_id());
+    account.username = username.to_string();
+    account.refresh_token = Some(refresh_token.trim().to_string());
+    insert_account(account)
+}
+
+pub fn delete_account(id: u64) -> Result<(), String> {
+    if let Some(arc) = account_arc(id) {
+        steam::stop_boost(id, arc);
+    }
+    {
+        let mut list = accounts()
+            .lock()
+            .map_err(|_| "account list lock poisoned".to_string())?;
+        list.retain(|arc| arc.lock().map(|a| a.id != id).unwrap_or(false));
+        telegram::update_accounts_for_bot(&list);
+    }
+
+    let _guard = config_write_lock().lock().unwrap();
+    let mut config = AppConfig::load();
+    let before = config.accounts.len();
+    config.accounts.retain(|account| account.id != id);
+    if config.accounts.len() == before {
+        return Err("Account not found".to_string());
+    }
+    config.save();
+    let _ = std::fs::remove_file(AppConfig::config_path().with_extension("bak"));
+    logger::log_info(&format!("Deleted account ID {id}"));
+    Ok(())
+}
+
+pub fn start_account(id: u64) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    steam::start_boost(account);
+    Ok(())
+}
+
+pub fn stop_account(id: u64) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    steam::stop_boost(id, account);
+    Ok(())
+}
+
+pub fn restart_account(id: u64) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    steam::restart_boost(id, account);
+    Ok(())
+}
+
+pub fn submit_guard(id: u64, code: &str) -> Result<(), String> {
+    if code.trim().is_empty() {
+        return Err("Enter the Steam Guard code first".to_string());
+    }
+    steam::submit_guard_code(id, code.trim());
+    Ok(())
+}
+
+/// Adds one game to an account's boost list and hot-reloads its presence.
+pub fn add_game_to_account(id: u64, app_id: u32, name: &str) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let snapshot = {
+        let mut live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        if live.games.iter().any(|game| game.app_id == app_id) {
+            return Err("This game is already in the list".to_string());
+        }
+        live.games.push(GameEntry::new(app_id, name.to_string()));
+        live.clone()
+    };
+    persist_account(snapshot.clone())?;
+    steam::update_presence(
+        id,
+        snapshot.games.clone(),
+        snapshot.custom_title.clone(),
+        snapshot.persona_state,
+        snapshot.afk_reply_custom.clone(),
+    );
+    Ok(())
+}
+
+pub fn remove_game_from_account(id: u64, app_id: u32) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let snapshot = {
+        let mut live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        live.games.retain(|game| game.app_id != app_id);
+        live.clone()
+    };
+    persist_account(snapshot.clone())?;
+    steam::update_presence(
+        id,
+        snapshot.games.clone(),
+        snapshot.custom_title.clone(),
+        snapshot.persona_state,
+        snapshot.afk_reply_custom.clone(),
+    );
+    Ok(())
+}
+
+/// Saves the connection extras shown on the account detail page.
+#[allow(clippy::too_many_arguments)]
+pub fn save_account_extra(
+    id: u64,
+    proxy: Option<String>,
+    backup_proxy: Option<String>,
+    preset_enabled: bool,
+    preset_games: Vec<GameEntry>,
+    preset_start_hour: u8,
+    preset_end_hour: u8,
+) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let snapshot = {
+        let mut live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        live.proxy = proxy.filter(|value| !value.trim().is_empty());
+        live.backup_proxy = backup_proxy.filter(|value| !value.trim().is_empty());
+        live.game_preset_enabled = preset_enabled;
+        live.preset_games = preset_games;
+        live.preset_start_hour = preset_start_hour.min(23);
+        live.preset_end_hour = preset_end_hour.min(23);
+        live.clone()
+    };
+    persist_account(snapshot)?;
+    Ok(())
+}
+
+/// Re-checks VAC / trade bans through the Steam Web API.
+pub fn refresh_account_health(id: u64) -> Result<(), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let (steam_id, username) = {
+        let live = account
+            .lock()
+            .map_err(|_| "account lock poisoned".to_string())?;
+        (live.steam_id, live.username.clone())
+    };
+    if steam_id == 0 {
+        return Err("The account is not connected yet".to_string());
+    }
+    let api_key = ui_settings().steam_web_api_key;
+    if api_key.trim().is_empty() {
+        return Err("Set the Steam Web API key in Settings first".to_string());
+    }
+
+    std::thread::spawn(
+        move || match account_health::check_steam_bans(steam_id, &api_key) {
+            Ok((vac, trade)) => {
+                let snapshot = {
+                    let mut live = account.lock().unwrap();
+                    live.vac_banned = vac;
+                    live.trade_banned = trade;
+                    live.health_last_checked =
+                        Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                    live.clone()
+                };
+                let _ = persist_account(snapshot);
+                logger::log_info(&format!(
+                    "[{username}] Health check: VAC={vac}, trade ban={trade}"
+                ));
+            }
+            Err(error) => logger::log_warn(&format!("[{username}] Health check failed: {error}")),
+        },
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Steam Market: active listings, bulk sell and price history
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct ListingView {
+    pub listing_id: String,
+    pub name: String,
+    pub price: f64,
+    pub lowest: Option<f64>,
+}
+
+static MARKET_LISTINGS: OnceLock<Mutex<Vec<ListingView>>> = OnceLock::new();
+static MARKET_BUSY: AtomicBool = AtomicBool::new(false);
+static MARKET_MESSAGE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn market_listings_cell() -> &'static Mutex<Vec<ListingView>> {
+    MARKET_LISTINGS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn market_message_cell() -> &'static Mutex<Option<String>> {
+    MARKET_MESSAGE.get_or_init(|| Mutex::new(None))
+}
+
+fn set_market_message(message: impl Into<String>) {
+    if let Ok(mut cell) = market_message_cell().lock() {
+        *cell = Some(message.into());
+    }
+}
+
+/// Reads the QR web session (refresh token), proxy and identity secret.
+fn account_web_session(id: u64) -> Result<(u64, String, Option<String>, Option<String>), String> {
+    let account = account_arc(id).ok_or_else(|| "account not found".to_string())?;
+    let live = account
+        .lock()
+        .map_err(|_| "account lock poisoned".to_string())?;
+    let token = live.refresh_token.clone().unwrap_or_default();
+    if token.trim().is_empty() {
+        return Err(
+            "QR login is required for Steam Market actions (add the account with QR).".to_string(),
+        );
+    }
+    Ok((
+        live.steam_id,
+        token,
+        live.proxy.clone(),
+        live.identity_secret.clone(),
+    ))
+}
+
+/// Loads the account's active Steam Market listings in the background.
+pub fn load_market_listings(id: u64) {
+    if MARKET_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    set_market_message("Loading listings...");
+    let context = account_web_session(id);
+    std::thread::spawn(move || {
+        let result = match context {
+            Ok((_steam_id, token, proxy, _identity)) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                match runtime {
+                    Ok(runtime) => runtime.block_on(
+                        supbooster_core::inventory::fetch_my_market_listings(Some(token), proxy),
+                    ),
+                    Err(error) => Err(format!("runtime: {error}")),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(listings) => {
+                let views: Vec<ListingView> = listings
+                    .into_iter()
+                    .map(|listing| ListingView {
+                        listing_id: listing.listing_id,
+                        name: listing.name,
+                        price: listing.listed_price_usd,
+                        lowest: listing.market_lowest_usd,
+                    })
+                    .collect();
+                let count = views.len();
+                if let Ok(mut cell) = market_listings_cell().lock() {
+                    *cell = views;
+                }
+                set_market_message(format!("{count} active listings loaded"));
+            }
+            Err(error) => {
+                logger::log_warn(&format!("Market listings failed: {error}"));
+                set_market_message(error);
+            }
+        }
+        MARKET_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Returns `(listings, message, busy)` for the inventory page.
+pub fn market_listings() -> (Vec<ListingView>, Option<String>, bool) {
+    let listings = market_listings_cell()
+        .lock()
+        .map(|cell| cell.clone())
+        .unwrap_or_default();
+    let message = market_message_cell()
+        .lock()
+        .ok()
+        .and_then(|cell| cell.clone());
+    (listings, message, MARKET_BUSY.load(Ordering::SeqCst))
+}
+
+/// Cancels one active listing in the background.
+pub fn cancel_market_listing(id: u64, listing_id: String) {
+    let context = account_web_session(id);
+    std::thread::spawn(move || match context {
+        Ok((_steam_id, token, proxy, _identity)) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => {
+                    match runtime.block_on(supbooster_core::inventory::cancel_market_listing(
+                        &listing_id,
+                        Some(token),
+                        proxy,
+                    )) {
+                        Ok(()) => {
+                            if let Ok(mut cell) = market_listings_cell().lock() {
+                                cell.retain(|listing| listing.listing_id != listing_id);
+                            }
+                            set_market_message("Listing cancelled");
+                        }
+                        Err(error) => {
+                            logger::log_warn(&format!("Cancel listing failed: {error}"));
+                            set_market_message(error);
+                        }
+                    }
+                }
+                Err(error) => set_market_message(format!("runtime: {error}")),
+            }
+        }
+        Err(error) => set_market_message(error),
+    });
+}
+
+/// Sells duplicate marketable cards (keeps one copy per market hash name).
+pub fn sell_duplicate_cards(id: u64) -> Result<usize, String> {
+    let (steam_id, token, proxy, identity) = account_web_session(id)?;
+    let items = supbooster_core::inventory::get_cached_detailed_inventory(steam_id);
+    if items.is_empty() {
+        return Err("No cached inventory. Refresh the inventory first.".to_string());
+    }
+    let settings = ui_settings();
+    let report = supbooster_core::trade_rules::find_duplicate_items_for_account(
+        &items,
+        &settings,
+        settings.trade_keep_min_copies.max(1),
+    );
+    if report.duplicate_asset_ids.is_empty() {
+        return Err("No duplicate marketable cards found.".to_string());
+    }
+    let targets: Vec<supbooster_core::data::InventoryItem> = items
+        .into_iter()
+        .filter(|item| report.duplicate_asset_ids.contains(&item.asset_id))
+        .filter(|item| item.marketable && item.app_id == 753)
+        .collect();
+    if targets.is_empty() {
+        return Err("No duplicate marketable cards found.".to_string());
+    }
+    let count = targets.len();
+    let strategy = settings.sell_strategy;
+    let offset = settings.sell_custom_offset;
+    set_market_message(format!("Selling {count} duplicate cards..."));
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let result = match runtime {
+            Ok(runtime) => runtime.block_on(supbooster_core::inventory::execute_bulk_sell(
+                &targets,
+                strategy,
+                offset,
+                Some(token),
+                steam_id,
+                proxy,
+                identity,
+            )),
+            Err(error) => {
+                set_market_message(format!("runtime: {error}"));
+                return;
+            }
+        };
+        let message = if result.total_sold > 0 {
+            format!(
+                "Sold {} cards for {:.2}$ (net {:.2}$). {} errors.{}",
+                result.total_sold,
+                result.total_gross,
+                result.total_net,
+                result.error_count,
+                if result.requires_mobile_confirmation {
+                    " Mobile confirmation required in the Steam app."
+                } else {
+                    ""
+                }
+            )
+        } else {
+            result
+                .error_message
+                .unwrap_or_else(|| "No cards were sold.".to_string())
+        };
+        logger::log_info(&format!("Bulk sell: {message}"));
+        set_market_message(message);
+    });
+    Ok(count)
+}
+
+/// Price history stats for a market hash name: `(prices, min)`.
+pub fn price_history(market_hash_name: &str) -> Option<(Vec<f64>, Option<f64>)> {
+    supbooster_core::inventory::get_price_history_stats(market_hash_name)
 }

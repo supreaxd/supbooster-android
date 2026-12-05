@@ -98,12 +98,12 @@ struct CachedInventory {
 
 static DETAILED_INVENTORY_CACHE: OnceLock<Mutex<HashMap<u64, CachedInventory>>> = OnceLock::new();
 static ACTIVE_DROPS_CACHE: OnceLock<Mutex<HashMap<u64, Vec<ActiveDropGame>>>> = OnceLock::new();
-/// Consecutive empty responses per (steam_id, app_id, context_id). Steam
-/// occasionally answers with an empty 200 payload while throttling; one such
-/// response must not wipe the last known count.
-static ZERO_STREAKS: OnceLock<Mutex<HashMap<(u64, u32, u32), u32>>> = OnceLock::new();
+/// Consecutive empty responses per (steam_id, app_id, context_id) plus the time
+/// the streak started. Steam occasionally answers with an empty 200 payload
+/// while throttling; a couple of those must never wipe the last known count.
+static ZERO_STREAKS: OnceLock<Mutex<HashMap<(u64, u32, u32), (u32, Instant)>>> = OnceLock::new();
 
-fn zero_streaks() -> &'static Mutex<HashMap<(u64, u32, u32), u32>> {
+fn zero_streaks() -> &'static Mutex<HashMap<(u64, u32, u32), (u32, Instant)>> {
     ZERO_STREAKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -112,10 +112,48 @@ fn get_cache() -> &'static Mutex<HashMap<u64, AccountInventoryInfo>> {
 }
 
 pub fn get_account_inventory(steam_id: u64) -> Option<AccountInventoryInfo> {
-    get_cache()
+    let cached = get_cache()
         .lock()
         .ok()
-        .and_then(|c| c.get(&steam_id).cloned())
+        .and_then(|c| c.get(&steam_id).cloned());
+    if cached
+        .as_ref()
+        .map(|info| info.total_items > 0)
+        .unwrap_or(false)
+    {
+        return cached;
+    }
+
+    // The count poll can be throttled while the detailed cache still holds the
+    // real items. Derive the summary from that cache instead of showing zeros.
+    let items = get_cached_detailed_inventory(steam_id);
+    if items.is_empty() {
+        return cached;
+    }
+    let total_items: usize = items.iter().map(|item| item.amount.max(1) as usize).sum();
+    let card_count = items.iter().filter(|item| item.app_id == 753).count();
+    let cs2_items = items.iter().filter(|item| item.app_id == 730).count();
+    let tf2_items = items.iter().filter(|item| item.app_id == 440).count();
+    let value: f64 = items
+        .iter()
+        .filter_map(|item| {
+            item.market_price
+                .map(|price| price * f64::from(item.amount.max(1)))
+        })
+        .sum();
+    Some(AccountInventoryInfo {
+        steam_id,
+        total_items,
+        card_count,
+        cs2_items,
+        tf2_items,
+        estimated_value_str: if value > 0.0 {
+            format!("{value:.2}")
+        } else {
+            String::new()
+        },
+        last_checked: cached.map(|info| info.last_checked).unwrap_or_default(),
+    })
 }
 
 fn get_detailed_cache() -> &'static Mutex<HashMap<u64, CachedInventory>> {
@@ -2043,24 +2081,29 @@ async fn fetch_inventory_context_count_stable(
         None => first.unwrap_or(previous),
     };
 
-    // Two empty answers in a row are treated as a real empty inventory, but a
-    // single throttled cycle keeps the previous good count.
+    // Steam can answer with empty payloads for a long time while throttling.
+    // Only accept a zero once the account has reported empty on three separate
+    // polls spanning at least 30 minutes; until then keep the last good count.
     let key = (steam_id, app_id, context_id);
-    let streak = {
+    let (streak, first_empty) = {
         let mut map = zero_streaks()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = map.entry(key).or_insert(0);
+        let entry = map.entry(key).or_insert((0, Instant::now()));
         if result == 0 && previous > 0 {
-            *entry += 1;
-            *entry
+            if entry.0 == 0 {
+                entry.1 = Instant::now();
+            }
+            entry.0 += 1;
+            (entry.0, entry.1)
         } else {
-            *entry = 0;
-            0
+            *entry = (0, Instant::now());
+            (0, Instant::now())
         }
     };
 
-    if streak == 1 {
+    let confirmed_empty = streak >= 3 && first_empty.elapsed() >= Duration::from_secs(30 * 60);
+    if result == 0 && previous > 0 && !confirmed_empty {
         logger::log_warn(&format!(
             "[{}] {} inventory still empty after retry; keeping previous count {}",
             username, label, previous
