@@ -7237,6 +7237,101 @@ impl App {
             },
         );
 
+        section(
+            ui,
+            "device_notifications",
+            Icon::Card,
+            strings.pick(
+                "Device notifications",
+                "Cihaz bildirimleri",
+                "Уведомления устройства",
+            ),
+            true,
+            |ui| {
+                ui.label(
+                    RichText::new(strings.pick(
+                        "Native Android notifications. A card drop shows the account, card and price.",
+                        "Yerel Android bildirimleri. Kart düşüşünde hesap, kart ve fiyat görünür.",
+                        "Системные уведомления Android. В дропе видны аккаунт, карточка и цена.",
+                    ))
+                    .size(10.0)
+                    .color(muted(ui)),
+                );
+                if ui
+                    .checkbox(
+                        &mut self.settings.mobile_notify_drops,
+                        strings.pick(
+                            "Card drop alerts",
+                            "Kart düşüş bildirimleri",
+                            "Оповещения о карточках",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.mobile_notify_errors,
+                        strings.pick(
+                            "Error alerts",
+                            "Hata bildirimleri",
+                            "Оповещения об ошибках",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.mobile_notify_status,
+                        strings.pick(
+                            "Status alerts (chatty)",
+                            "Durum bildirimleri (sık)",
+                            "Оповещения о состоянии (частые)",
+                        ),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(4.0);
+                if icons::button(
+                    ui,
+                    Icon::Send,
+                    strings.pick(
+                        "Send test notification",
+                        "Test bildirimi gönder",
+                        "Отправить тестовое уведомление",
+                    ),
+                    accent(ui),
+                ) {
+                    crate::test_notification();
+                }
+                if !supbooster_core::notifications::sink_ready() {
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "Start boosting first: the notification bridge lives in the booster service.",
+                            "Önce boost'u başlatın: bildirim köprüsü boost servisinde çalışır.",
+                            "Сначала запустите буст: мост уведомлений работает в сервисе буста.",
+                        ))
+                        .size(9.5)
+                        .color(theme::warning(ui)),
+                    );
+                }
+                ui.label(
+                    RichText::new(strings.pick(
+                        "If notifications stay silent, allow them for SupBoost in Android settings.",
+                        "Bildirim gelmiyorsa Android ayarlarından SupBoost'a izin verin.",
+                        "Если уведомления не приходят, разрешите их для SupBoost в настройках Android.",
+                    ))
+                    .size(9.0)
+                    .color(muted(ui)),
+                );
+            },
+        );
+
         #[cfg(target_os = "android")]
         {
             ui.add_space(6.0);

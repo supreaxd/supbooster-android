@@ -489,15 +489,49 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
                         || ((err_str.contains("InvalidCredentials") || err_str.contains("AccessToken")) && password.is_empty());
 
                     if is_fatal_auth {
-                        let friendly_err = if err_str.contains("InvalidCredentials") || err_str.contains("AccessToken") {
-                            "Session key invalid or expired. Please log in via QR code again.".to_string()
+                        let language = crate::data::get_global_settings().language;
+                        let friendly_err = if err_str.contains("InvalidCredentials")
+                            || err_str.contains("AccessToken")
+                        {
+                            match language {
+                                crate::i18n::Language::Turkish => {
+                                    "Oturum anahtarı geçersiz veya süresi dolmuş. Lütfen QR kod ile tekrar giriş yapın.".to_string()
+                                }
+                                crate::i18n::Language::Russian => {
+                                    "Ключ сессии недействителен или истёк. Войдите снова по QR-коду.".to_string()
+                                }
+                                crate::i18n::Language::English => {
+                                    "Session key invalid or expired. Please log in via QR code again.".to_string()
+                                }
+                            }
                         } else if err_str.contains("InvalidPassword") {
-                            "Invalid password entered!".to_string()
+                            match language {
+                                crate::i18n::Language::Turkish => {
+                                    "Girilen şifre hatalı!".to_string()
+                                }
+                                crate::i18n::Language::Russian => {
+                                    "Неверный пароль!".to_string()
+                                }
+                                crate::i18n::Language::English => {
+                                    "Invalid password entered!".to_string()
+                                }
+                            }
                         } else {
-                            format!("Login failed: {}", err_str)
+                            match language {
+                                crate::i18n::Language::Turkish => {
+                                    format!("Giriş başarısız: {}", err_str)
+                                }
+                                crate::i18n::Language::Russian => {
+                                    format!("Ошибка входа: {}", err_str)
+                                }
+                                crate::i18n::Language::English => {
+                                    format!("Login failed: {}", err_str)
+                                }
+                            }
                         };
                         logger::log_error(&format!("[{}] Login error: {}", username, err_str));
                         crate::discord::notify_error(&username, &friendly_err);
+                        crate::notifications::notify_error(&username, &friendly_err);
                         let mut a = acc_for_task.lock().unwrap();
                         a.status = AccountStatus::Error(friendly_err);
                         return;
@@ -547,6 +581,14 @@ pub fn start_boost(account: Arc<Mutex<Account>>) {
             }
             logger::log_success(&format!("[{}] Steam connection established! Hour boosting active.", username));
             crate::discord::notify_status_change(&username, &AccountStatus::Boosting);
+            crate::notifications::notify_status(
+                &username,
+                match crate::data::get_global_settings().language {
+                    crate::i18n::Language::Turkish => "Boosting aktif",
+                    crate::i18n::Language::Russian => "Буст активен",
+                    crate::i18n::Language::English => "Boosting active",
+                },
+            );
             debug_log::log_packet(&username, PacketDirection::Inbound, "Login::Success", "Steam session opened", PacketCategory::Session);
 
             let my_steam_id = u64::from(connection.steam_id());

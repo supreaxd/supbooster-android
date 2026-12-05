@@ -316,6 +316,15 @@ fn dispatch(method: &str, params: &Value, auth: &Auth) -> Result<Value, protocol
             let id = id_param(params)?;
             account_detail_payload(id)
         }
+        "accounts.transfer" => {
+            // Exports Steam session tokens (never passwords) so a paired
+            // device can import the accounts. Restricted to full-scope peers.
+            require(auth, "full")?;
+            let id = params.get("id").and_then(Value::as_u64);
+            let result = service::accounts_transfer(id);
+            audit(auth, method, params);
+            Ok(result)
+        }
         "accounts.drops" => {
             require(auth, "read")?;
             let steam_id = params.get("steam_id").and_then(Value::as_u64).unwrap_or(0);

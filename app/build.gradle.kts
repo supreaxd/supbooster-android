@@ -48,8 +48,8 @@ android {
         applicationId = "com.supreaxd.supbooster"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10509
-        versionName = "1.5.9"
+        versionCode = 10601
+        versionName = "1.6.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -103,4 +103,5 @@ tasks.configureEach {
         "preReleaseBuild" -> dependsOn(cargoBuildRelease)
     }
 }
+
 

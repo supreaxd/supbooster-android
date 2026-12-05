@@ -23,13 +23,18 @@ to expand the full 3x3 grid and **Hide tabs** to collapse again):
 | **Accounts** | QR or username/password login, Steam Guard, per-account detail (games, preset, proxy, AFK reply, shared/identity secret), ban check, delete confirmation. The game editor has **Add all games** / **Clear all** shortcuts plus an unsaved-changes indicator |
 | **Logs** | Live backend + UI logs, level filters, search, CSV/TXT export, copy, clear |
 | **Bot** | Telegram and Discord notifications, per-event toggles, custom card templates, test message |
-| **PC** | Connect to a SupBoost desktop running the PC Connection server: probe the certificate, pair once, then mirror status/accounts/settings/logs and run actions |
+| **PC** | Connect to a SupBoost desktop running the PC Connection server: probe the certificate, pair once, then mirror status/accounts/settings/logs, run actions and **import the desktop's accounts with their Steam session tokens** (no password needed) |
 | **Settings** | Dark/Light/System theme, presets, custom colors, EN/TR/RU, UI scale, inventory/pricing, proxy pool, AFK auto-reply, scheduler, auto-sell rules, automation & sync, data export, diagnostics |
 
 Also included:
 
 - Adaptive launcher icon (vector, monochrome layer for themed icons) and a
   dedicated notification icon.
+- **Device notifications:** native Android alerts for card drops (account,
+  card and price), login/boost errors and optional status changes. Toggles and
+  a test button live in **Settings → Device notifications**. Notification text
+  and the channel name follow the in-app EN/TR/RU language. Off-screen drops
+  still notify because the foreground service holds the process awake.
 - Battery-optimization exemption, partial wake lock, high-performance Wi-Fi
   lock, `specialUse` foreground service and boot autostart.
 - Credentials are encrypted at rest with an app-local ChaCha20-Poly1305 key
@@ -75,6 +80,16 @@ probe the certificate, pair once with the code shown on the PC, and from then on
 mirror the desktop's status, accounts, settings and logs and use the same
 start/stop/restart, health, inventory, market, trade and free-game actions. It
 uses the same protocol, certificate pinning and pairing rules.
+
+**Account transfer (PC → phone, 1.6.0 / desktop 1.5.4):** in the phone's PC tab,
+open **Accounts → Import from PC** and confirm. The desktop exports each
+account's Steam session token plus Steam Guard secrets and the game list; the
+phone imports them and logs in exactly like a QR login, so accounts that were
+added to the PC by QR (and have no password) still work. Passwords are never
+exported, and the action requires the paired device to hold the `full` scope.
+As of **v1.6.1** the phone's own server exposes the same `accounts.transfer`
+method, so two phones can transfer accounts to each other (both devices must run
+1.6.1 or newer).
 
 ## Architecture
 

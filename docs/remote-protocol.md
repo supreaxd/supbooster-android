@@ -169,6 +169,19 @@ Yanıt: `{"added": 1, "skipped": 0, "errors": [{"username": "...", "error": "...
 
 `accounts.detail`, `accounts.list` ve `accounts.drops` şifre/secret döndürmez.
 
+### `accounts.transfer` (masaüstü ve telefon sunucusu)
+
+```json
+{"id": 1}
+```
+
+`id` opsiyoneldir; verilmezse tüm hesaplar döner. Yanıt:
+`{"accounts": [...], "transferable": 2, "skipped": 1}`. Her hesap `username`,
+`refresh_token`, `shared_secret`, `identity_secret`, profil alanları ve oyun
+listesini içerir; **şifre asla döndürülmez**. `full` scope ister (telefon sunucusu da v1.6.1'den itibaren bu metodu sunar). Telefon bu
+yanıtı **PC → Accounts → Import from PC** ile içe aktarır ve QR girişi gibi
+kayıtlı oturum anahtarıyla bağlanır.
+
 ### `accounts.update`
 
 ```json

@@ -1,7 +1,6 @@
 use crate::data::{ActiveDropGame, InventoryItem, PriceHistory, SellStrategy};
 use crate::discord::notify_card_drop;
 use crate::logger;
-use crate::notifications::show_toast;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -51,10 +50,12 @@ pub fn record_card_drop(event: CardDropEvent) {
         }
     }
 
-    // Windows toast bildirimi
-    show_toast(
-        &format!("ğŸƒ Kart DÃ¼ÅŸtÃ¼! - {}", event.game_name),
-        &format!("Kart: {} | Fiyat: {}", event.card_name, event.market_price),
+    // Yerel (Android) sistem bildirimi + Discord webhook
+    crate::notifications::notify_card_drop(
+        &event.username,
+        &event.game_name,
+        &event.card_name,
+        &event.market_price,
     );
 
     // Discord webhook bildirimi

@@ -3,6 +3,8 @@
 use supbooster_core::data::{ActiveDropGame, AppSettings};
 
 #[cfg(target_os = "android")]
+mod notify;
+#[cfg(target_os = "android")]
 mod remote;
 #[cfg(target_os = "android")]
 mod remote_client;
@@ -555,6 +557,18 @@ pub(crate) fn send_telegram_test() {
     }
 }
 
+/// Posts a local device notification so the permission/channel can be checked.
+pub(crate) fn test_notification() {
+    #[cfg(target_os = "android")]
+    {
+        crate::notify::post(
+            "info",
+            "SupBoost",
+            "Test bildirimi / Test notification",
+        );
+    }
+}
+
 /// The most recent log lines shown in the Settings > Logs card.
 pub(crate) fn log_lines(limit: usize) -> Vec<(String, String)> {
     #[cfg(target_os = "android")]
@@ -985,9 +999,10 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 #[no_mangle]
 pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeStart(
     mut env: jni::JNIEnv,
-    _class: jni::objects::JClass,
+    class: jni::objects::JClass,
     files_dir: jni::objects::JString,
 ) {
+    crate::notify::init(&mut env, &class);
     let dir = env
         .get_string(&files_dir)
         .map(|value| value.into())

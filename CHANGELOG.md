@@ -1,5 +1,50 @@
 # Changelog
 
+## v1.6.1 (2026-12-06)
+### Phone ⇄ phone account transfer
+- **`accounts.transfer` on the phone server:** a paired device can now pull
+  this phone's accounts with their Steam **session tokens** and Guard secrets,
+  exactly like the desktop export. Passwords are never exported.
+- Fixes **"Unknown method 'accounts.transfer'"** when importing from another
+  phone that runs an older build; both devices need 1.6.1.
+- The method requires the `full` scope and every transfer is written to the
+  device audit log.
+
+## v1.6.0 (2026-12-05)
+### Device notifications
+- **Native card-drop alerts:** a real Android notification is posted for every
+  new drop with the account, game, card name and market price, even with the
+  screen off or the app in the background.
+- **Error alerts:** fatal login/boost errors post a notification with the
+  account name and a friendly reason.
+- **Optional status alerts:** "boosting active" style notifications behind an
+  opt-in toggle (off by default because it is chatty).
+- **Settings → Device notifications:** three toggles and a **Send test
+  notification** button. The remote settings schema exposes the new fields to
+  the desktop app under *Notifications*.
+- Notifications use a dedicated `supboost_events` channel
+  (`IMPORTANCE_DEFAULT`, vibration) with a deep link back to the app; the
+  existing low-importance foreground-service notification is unchanged.
+- **Language-aware:** notification titles, bodies and the channel name follow
+  the in-app English/Turkish/Russian language, including localized login errors.
+
+### Account transfer (PC → phone)
+- **Import from PC** in the **PC → Accounts** section copies the desktop's
+  accounts with their Steam **session tokens** and Guard secrets, so accounts
+  that were added to the PC by QR code (no password) log in on the phone
+  immediately.
+- Passwords are never exported. Existing accounts are updated in place; the
+  PC's game list is copied when the phone account has none. Requires the
+  `full` remote scope and an explicit confirmation.
+
+### Internals
+- Core notification bridge (`core::notifications`) with a platform sink; the
+  Android JNI bridge pins the `BoosterService` class so worker threads can post
+  notifications without the UI.
+- Card-drop event wiring moved from the log-only toast to the new bridge.
+
+---
+
 ## v1.5.9 (2026-12-05)
 ### UI
 - **Compact bottom navigation:** defaults to Panel, Drops, Items and Accounts

@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use supbooster_core::data::{
     Account, AccountStatus, AppConfig, AppSettings, GameEntry, PersonaState,
 };
@@ -617,6 +619,67 @@ pub fn account_detail(id: u64) -> Option<crate::AccountDetail> {
     })
 }
 
+/// Exports accounts for a paired device. Steam session tokens and Guard
+/// secrets are included (passwords are never exported) so the receiving
+/// device can keep boosting without re-entering credentials.
+pub fn accounts_transfer(id: Option<u64>) -> Value {
+    let runtime_accounts = match accounts().lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return serde_json::json!({"accounts": [], "transferable": 0, "skipped": 0}),
+    };
+
+    let mut exported = Vec::new();
+    let mut transferable = 0u64;
+    let mut skipped = 0u64;
+
+    for account in runtime_accounts {
+        let Ok(account) = account.lock() else {
+            continue;
+        };
+        if let Some(want) = id {
+            if account.id != want {
+                continue;
+            }
+        }
+        let token = account
+            .refresh_token
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        let has_token = token.is_some();
+        if has_token {
+            transferable += 1;
+        } else {
+            skipped += 1;
+        }
+        exported.push(serde_json::json!({
+            "id": account.id,
+            "username": account.username,
+            "custom_title": account.custom_title,
+            "steam_id": account.steam_id,
+            "persona_name": account.persona_name,
+            "avatar_url": account.avatar_url,
+            "refresh_token": token,
+            "shared_secret": account.shared_secret,
+            "identity_secret": account.identity_secret,
+            "proxy": account.proxy,
+            "backup_proxy": account.backup_proxy,
+            "transferable": has_token,
+            "games": account.games.iter().map(|game| serde_json::json!({
+                "app_id": game.app_id,
+                "name": game.name,
+                "target_hours": game.target_hours,
+                "boosted_hours": game.boosted_hours,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+
+    serde_json::json!({
+        "accounts": exported,
+        "transferable": transferable,
+        "skipped": skipped,
+    })
+}
+
 /// Writes the edited presence/game list into the live worker, persists the
 /// account and hot-reloads the Steam presence of a running session.
 pub fn save_account_presence(
@@ -834,12 +897,18 @@ fn next_account_id() -> u64 {
     candidate
 }
 
-fn insert_account(mut account: Account) -> Result<u64, String> {
+fn insert_account(account: Account) -> Result<u64, String> {
+    insert_account_inner(account, true)
+}
+
+fn insert_account_inner(mut account: Account, clear_games: bool) -> Result<u64, String> {
     let id = account.id;
     let username = account.username.clone();
-    // A new account starts with an empty game list: the worker fills it from
-    // the account's own Steam library on the first successful login.
-    account.games.clear();
+    if clear_games {
+        // A new account starts with an empty game list: the worker fills it from
+        // the account's own Steam library on the first successful login.
+        account.games.clear();
+    }
     persist_account(account.clone())?;
 
     let arc = Arc::new(Mutex::new(account));
@@ -945,6 +1014,222 @@ pub fn add_account_with_token(username: &str, refresh_token: &str) -> Result<u64
     account.username = username.to_string();
     account.refresh_token = Some(refresh_token.trim().to_string());
     insert_account(account)
+}
+
+/// Imports accounts exported by the desktop app (`accounts.transfer`).
+///
+/// Passwords are deliberately not exported; the desktop sends the stored Steam
+/// session token (and Steam Guard secrets), so imported accounts log in exactly
+/// like a QR login and do not depend on the password being known.
+pub fn import_pc_accounts(entries: &[Value]) -> (usize, usize, usize) {
+    let mut imported = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let runtime = accounts()
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default();
+
+    for entry in entries {
+        let username = entry
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if username.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let refresh_token = entry
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        let shared_secret = entry
+            .get("shared_secret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let identity_secret = entry
+            .get("identity_secret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let custom_title = entry
+            .get("custom_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let persona_name = entry
+            .get("persona_name")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let avatar_url = entry
+            .get("avatar_url")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let steam_id = entry.get("steam_id").and_then(Value::as_u64).unwrap_or(0);
+        let proxy = entry
+            .get("proxy")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let backup_proxy = entry
+            .get("backup_proxy")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let games = transfer_games(entry.get("games"));
+
+        let existing = runtime
+            .iter()
+            .find(|arc| {
+                arc.lock()
+                    .map(|account| account.username.eq_ignore_ascii_case(&username))
+                    .unwrap_or(false)
+            })
+            .cloned();
+
+        if let Some(arc) = existing {
+            let snapshot = {
+                let Ok(mut account) = arc.lock() else {
+                    skipped += 1;
+                    continue;
+                };
+                let mut changed = false;
+                if let Some(token) = &refresh_token {
+                    if account.refresh_token.as_deref() != Some(token.as_str()) {
+                        account.refresh_token = Some(token.clone());
+                        changed = true;
+                    }
+                }
+                if let Some(secret) = &shared_secret {
+                    if account.shared_secret.as_deref() != Some(secret.as_str()) {
+                        account.shared_secret = Some(secret.clone());
+                        changed = true;
+                    }
+                }
+                if let Some(secret) = &identity_secret {
+                    if account.identity_secret.as_deref() != Some(secret.as_str()) {
+                        account.identity_secret = Some(secret.clone());
+                        changed = true;
+                    }
+                }
+                if account.steam_id == 0 && steam_id > 0 {
+                    account.steam_id = steam_id;
+                    changed = true;
+                }
+                if account.custom_title.is_empty() {
+                    if let Some(title) = &custom_title {
+                        account.custom_title = title.clone();
+                        changed = true;
+                    }
+                }
+                if account.persona_name.is_none() {
+                    if let Some(name) = &persona_name {
+                        account.persona_name = Some(name.clone());
+                        changed = true;
+                    }
+                }
+                if account.avatar_url.is_none() {
+                    if let Some(url) = &avatar_url {
+                        account.avatar_url = Some(url.clone());
+                        changed = true;
+                    }
+                }
+                if account.proxy.is_none() {
+                    if let Some(value) = &proxy {
+                        account.proxy = Some(value.clone());
+                        changed = true;
+                    }
+                }
+                if account.backup_proxy.is_none() {
+                    if let Some(value) = &backup_proxy {
+                        account.backup_proxy = Some(value.clone());
+                        changed = true;
+                    }
+                }
+                if account.games.is_empty() && !games.is_empty() {
+                    account.games = games.clone();
+                    changed = true;
+                }
+                if changed {
+                    Some(account.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snapshot) = snapshot {
+                if persist_account(snapshot).is_ok() {
+                    updated += 1;
+                } else {
+                    skipped += 1;
+                }
+            } else {
+                skipped += 1;
+            }
+        } else {
+            let Some(token) = refresh_token else {
+                // No session token means the account cannot log in on the phone
+                // without a QR/password login, so leave it on the PC.
+                skipped += 1;
+                continue;
+            };
+            let mut account = Account::new(next_account_id());
+            account.username = username.clone();
+            account.refresh_token = Some(token);
+            account.shared_secret = shared_secret;
+            account.identity_secret = identity_secret;
+            account.steam_id = steam_id;
+            account.custom_title = custom_title.unwrap_or_default();
+            account.persona_name = persona_name;
+            account.avatar_url = avatar_url;
+            account.proxy = proxy;
+            account.backup_proxy = backup_proxy;
+            account.games = games;
+            match insert_account_inner(account, false) {
+                Ok(_) => imported += 1,
+                Err(error) => {
+                    logger::log_warn(&format!("PC transfer: could not import {username}: {error}"));
+                    skipped += 1;
+                }
+            }
+        }
+    }
+
+    logger::log_info(&format!(
+        "PC transfer: imported {imported}, updated {updated}, skipped {skipped}"
+    ));
+    (imported, updated, skipped)
+}
+
+fn transfer_games(value: Option<&Value>) -> Vec<GameEntry> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let app_id = item.get("app_id").and_then(Value::as_u64)? as u32;
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let mut game = GameEntry::new(app_id, name);
+                    game.target_hours = item.get("target_hours").and_then(Value::as_f64);
+                    game.boosted_hours =
+                        item.get("boosted_hours").and_then(Value::as_f64).unwrap_or(0.0);
+                    Some(game)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn delete_account(id: u64) -> Result<(), String> {

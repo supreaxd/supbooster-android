@@ -32,8 +32,7 @@ public class BoosterService extends Service {
     static native void nativeImportResult(boolean success, String message);
 
     private PowerManager.WakeLock wakeLock;
-    private WifiManager.WifiLock wifiLock;
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private WifiManager.WifiLock wifiLock;    private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable updater = new Runnable() {
         @Override
         public void run() {
@@ -45,6 +44,7 @@ public class BoosterService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        Notifications.setContext(this);
         createNotificationChannel();
         startForeground(NOTIFICATION_ID, buildNotification("Başlatılıyor…"));
 
@@ -151,5 +151,10 @@ public class BoosterService extends Service {
         if (manager != null) {
             manager.notify(NOTIFICATION_ID, buildNotification(text));
         }
+    }
+
+    /** Called from Rust for drops, errors and status events. */
+    public static void postEvent(String title, String body, String kind, String lang) {
+        Notifications.post(title, body, kind, lang);
     }
 }

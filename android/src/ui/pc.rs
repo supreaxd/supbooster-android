@@ -11,7 +11,7 @@ use egui::{Color32, RichText};
 use serde_json::{json, Map, Value};
 
 use crate::remote_client::{self, PcClient, PcCommand, PcError, PcEvent, PcServer, ServerInfo};
-use supbooster_core::i18n::Strings;
+use supbooster_core::i18n::{Language, Strings};
 
 use super::icons::{self, Icon};
 
@@ -477,6 +477,33 @@ impl PcView {
         {
             self.send("accounts.list", json!({}));
         }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(strings.pick("Import from PC", "PC'den içe aktar", "Импортировать с ПК"))
+                .clicked()
+            {
+                self.pending_confirm = Some((
+                    strings
+                        .pick(
+                            "Copy the PC's Steam accounts (session tokens) to this phone? Passwords are not copied.",
+                            "PC'deki Steam hesapları (oturum anahtarları) bu telefona kopyalansın mı? Şifreler kopyalanmaz.",
+                            "Скопировать аккаунты Steam (ключи сессий) с ПК на этот телефон? Пароли не копируются.",
+                        )
+                        .to_string(),
+                    "accounts.transfer".to_string(),
+                    json!({}),
+                ));
+            }
+            ui.label(
+                RichText::new(strings.pick(
+                    "Uses the PC's saved Steam session, so no password is needed.",
+                    "PC'de kayıtlı Steam oturumunu kullanır, şifre gerekmez.",
+                    "Использует сохранённую сессию Steam на ПК, пароль не нужен.",
+                ))
+                .font(egui::FontId::proportional(10.0))
+                .color(MUTED),
+            );
+        });
         ui.add_space(4.0);
         let accounts = self.accounts.clone();
         if accounts.is_empty() {
@@ -1172,6 +1199,28 @@ impl PcView {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+            }
+            "accounts.transfer" => {
+                let entries = result
+                    .get("accounts")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let (imported, updated, skipped) =
+                    crate::service::import_pc_accounts(&entries);
+                let message = match supbooster_core::data::get_global_settings().language {
+                    Language::Turkish => format!(
+                        "Aktarım tamam: {imported} yeni, {updated} güncellendi, {skipped} atlandı."
+                    ),
+                    Language::Russian => format!(
+                        "Перенос готов: {imported} новых, {updated} обновлено, {skipped} пропущено."
+                    ),
+                    Language::English => format!(
+                        "Transfer complete: {imported} new, {updated} updated, {skipped} skipped."
+                    ),
+                };
+                self.notice = Some((true, message));
+                self.refresh_status();
             }
             "settings.schema" => {
                 self.schema = Some(result);

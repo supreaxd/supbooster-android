@@ -42,6 +42,7 @@ public class MainActivity extends NativeActivity {
         }
 
         requestBatteryOptimizationExemption();
+        Notifications.setContext(this);
         startBoosterService();
     }
 

@@ -62,6 +62,21 @@ fn label_for(key: &str) -> (String, String, String) {
             "YÄ±kÄ±cÄ± iÅŸlemlerde onay".to_string(),
             "ĞŸĞ¾Ğ´Ñ‚Ğ²ĞµÑ€Ğ¶Ğ´Ğ°Ñ‚ÑŒ Ğ¾Ğ¿Ğ°ÑĞ½Ñ‹Ğµ Ğ´ĞµĞ¹ÑÑ‚Ğ²Ğ¸Ñ".to_string(),
         ),
+        "mobile_notify_drops" => (
+            "Card drop notifications".to_string(),
+            "Kart düşüş bildirimleri".to_string(),
+            "Уведомления о карточках".to_string(),
+        ),
+        "mobile_notify_errors" => (
+            "Error notifications".to_string(),
+            "Hata bildirimleri".to_string(),
+            "Уведомления об ошибках".to_string(),
+        ),
+        "mobile_notify_status" => (
+            "Status notifications".to_string(),
+            "Durum bildirimleri".to_string(),
+            "Уведомления о состоянии".to_string(),
+        ),
         "ui_scale" => (
             "Interface scale".to_string(),
             "ArayÃ¼z Ã¶lÃ§eÄŸi".to_string(),
@@ -106,6 +121,9 @@ fn group_for(key: &str) -> &'static str {
         return "appearance";
     }
     if key.starts_with("telegram_") || key.starts_with("discord_") {
+        return "notifications";
+    }
+    if key.starts_with("mobile_notify_") {
         return "notifications";
     }
     if key.starts_with("scheduler_") || key.starts_with("low_perf_") {

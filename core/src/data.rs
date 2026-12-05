@@ -602,6 +602,15 @@ pub struct AppSettings {
     pub telegram_notify_afk: bool,
     #[serde(default = "default_true")]
     pub telegram_notify_status: bool,
+
+    // --- Local (Android) device notifications ---
+    #[serde(default = "default_true")]
+    pub mobile_notify_drops: bool,
+    #[serde(default = "default_true")]
+    pub mobile_notify_errors: bool,
+    #[serde(default)]
+    pub mobile_notify_status: bool,
+
     #[serde(default = "default_true")]
     pub dev_debug_mode: bool,
     #[serde(default = "default_web_app_port")]
@@ -894,6 +903,9 @@ impl Default for AppSettings {
             telegram_notify_cards: true,
             telegram_notify_afk: true,
             telegram_notify_status: true,
+            mobile_notify_drops: true,
+            mobile_notify_errors: true,
+            mobile_notify_status: false,
             dev_debug_mode: true,
             web_app_port: 8080,
             web_app_url: String::new(),
