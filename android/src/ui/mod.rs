@@ -27,6 +27,7 @@ use supbooster_core::trade_rules::{
 use crate::ServiceController;
 
 mod icons;
+mod pc;
 mod theme;
 
 use icons::Icon;
@@ -40,6 +41,7 @@ enum Tab {
     Accounts,
     Logs,
     Bot,
+    Pc,
     Settings,
 }
 
@@ -181,6 +183,7 @@ pub struct App {
     inventory_sell_offset: f64,
     inventory_sell_confirm: bool,
     delete_confirm_account: Option<u64>,
+    pc_view: pc::PcView,
 }
 
 impl App {
@@ -272,6 +275,7 @@ impl App {
             inventory_sell_offset: initial_sell_offset,
             inventory_sell_confirm: false,
             delete_confirm_account: None,
+            pc_view: pc::PcView::new(),
         }
     }
 
@@ -706,6 +710,11 @@ impl App {
                 strings.pick("Bot", "Bot", "Бот"),
             ),
             (
+                Tab::Pc,
+                Icon::Link,
+                strings.pick("PC", "PC", "ПК"),
+            ),
+            (
                 Tab::Settings,
                 Icon::Settings,
                 strings.pick("Settings", "Ayarlar", "Настройки"),
@@ -715,10 +724,11 @@ impl App {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.spacing_mut().item_spacing.y = 2.0;
         let spacing = ui.spacing().item_spacing.x;
-        // Two rows of four: eight labelled tabs never overflow the panel, even
-        // at the largest UI scale.
-        let width = ((ui.available_width() - spacing * 3.0) / 4.0).max(1.0);
-        for row in entries.chunks(4) {
+        // Three rows of three: nine labelled tabs never overflow the panel,
+        // even at the largest UI scale.
+        let cols = 3.0;
+        let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
+        for row in entries.chunks(3) {
             ui.horizontal(|ui| {
                 for (tab, icon_kind, label) in row {
                     let response = icons::nav_button(
@@ -7530,6 +7540,7 @@ impl eframe::App for App {
                             Tab::Accounts => self.accounts_tab(ui, &strings),
                             Tab::Logs => self.logs_tab(ui, &strings),
                             Tab::Bot => self.bot_tab(ui, &strings),
+                            Tab::Pc => self.pc_view.draw(ui, &strings),
                             Tab::Settings => self.settings_tab(ui, &strings),
                         }
                         ui.add_space(24.0);

@@ -13,6 +13,27 @@ PC (SupBoost) ile telefon (SupBoost Android) arasındaki uzaktan yönetim protok
 - Sunucu yalnızca telefonda **Ayarlar → Mobil Bağlantı → Uzaktan yönetimi aç**
   işaretlendiğinde dinler; varsayılan kapalıdır.
 
+## İki yön
+
+Aynı protokol iki yönde de kullanılır:
+
+- **PC → telefon (Mobile Connection):** telefon sunucu, PC istemci.
+- **Telefon → PC (PC Connection):** PC sunucu, telefon istemci. PC'de
+  **Ayarlar → PC Bağlantısı** bölümünden açılır; telefon uygulamasında **PC**
+  sekmesinden bağlanılır. PC sunucusu `platform: "windows"` ve `pc-` önekli
+  `server_id` döndürür; yöntem listesi aynıdır.
+
+Her iki yönde de TLS + SHA-256 parmak izi pinleme, 6 haneli tek kullanımlık
+eşleştirme kodu, cihaz başına token ve kapsam denetimi geçerlidir. Token'lar PC
+tarafında Windows DPAPI (`dpapi:` öneki) ile, telefonda uygulama anahtarıyla
+şifrelenir. İki yön aynı anda açık olabilir; portların farklı olması gerekir
+(ikisi de varsayılan 8765'i kullanıyorsa birini değiştirin).
+
+PC sunucusu telefonla aynı ağdaysa LAN adresinden (`192.168.x.x:8765`) bağlanılır;
+Windows Güvenlik Duvarı'nda gelen TCP 8765 için SupBoost'a izin verilmelidir.
+USB üzerinden test için `adb reverse tcp:18765 tcp:8765` kullanılıp telefondan
+`127.0.0.1:18765` adresine bağlanılabilir.
+
 ## Çerçeveleme
 
 Her mesaj:

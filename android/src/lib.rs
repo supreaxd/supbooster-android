@@ -5,6 +5,8 @@ use supbooster_core::data::{ActiveDropGame, AppSettings};
 #[cfg(target_os = "android")]
 mod remote;
 #[cfg(target_os = "android")]
+mod remote_client;
+#[cfg(target_os = "android")]
 mod service;
 mod ui;
 

@@ -63,6 +63,13 @@ paired PC.
   the SupBoost audit log.
 - Protocol details and the method list: [`docs/remote-protocol.md`](docs/remote-protocol.md).
 
+The reverse direction is also supported since 1.5.8. The desktop app runs a
+matching TLS server (**Settings → PC Connection**); open the phone's **PC** tab,
+probe the certificate, pair once with the code shown on the PC, and from then on
+mirror the desktop's status, accounts, settings and logs and use the same
+start/stop/restart, health, inventory, market, trade and free-game actions. It
+uses the same protocol, certificate pinning and pairing rules.
+
 ## Architecture
 
 - `core/src/steam.rs` logs in with the stored refresh token
