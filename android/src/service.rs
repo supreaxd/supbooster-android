@@ -109,6 +109,10 @@ pub fn start(files_dir: String) {
         config.settings.discord_notify_status,
     );
 
+    // Start (or re-bind) the remote listener before the account early-return:
+    // the phone can be managed even with zero accounts configured.
+    crate::remote::apply_settings(&config.settings);
+
     let runtime_accounts: Vec<Arc<Mutex<Account>>> = config
         .accounts
         .iter()
@@ -141,6 +145,7 @@ pub fn start(files_dir: String) {
 }
 
 pub fn stop() {
+    crate::remote::stop();
     if !RUNNING.swap(false, Ordering::SeqCst) {
         log::info!("native worker already stopped");
         return;
@@ -245,6 +250,10 @@ pub fn save_ui_settings(settings: &AppSettings) -> Result<(), String> {
         settings.discord_notify_status,
     );
     telegram::init_telegram_bot();
+    // Tell connected PCs that the settings snapshot changed and apply any
+    // remote enable/port switch made from the phone UI.
+    crate::remote::bump_settings_rev();
+    crate::remote::apply_settings(settings);
     Ok(())
 }
 

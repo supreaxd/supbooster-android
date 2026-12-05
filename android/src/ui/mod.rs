@@ -132,6 +132,7 @@ pub struct App {
     controller: Option<ServiceController>,
     tab: Tab,
     settings: AppSettings,
+    settings_rev: u64,
     settings_dirty: bool,
     settings_dirty_at: Option<Instant>,
     last_theme: Option<ThemeSignature>,
@@ -213,6 +214,16 @@ impl App {
             controller,
             tab: Tab::Dashboard,
             settings,
+            settings_rev: {
+                #[cfg(target_os = "android")]
+                {
+                    crate::remote::settings_rev()
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    0
+                }
+            },
             settings_dirty: false,
             settings_dirty_at: None,
             last_theme: None,
@@ -7168,6 +7179,236 @@ impl App {
             },
         );
 
+        #[cfg(target_os = "android")]
+        {
+            ui.add_space(6.0);
+            let remote = crate::remote::status();
+            section(
+                ui,
+                "remote",
+                Icon::Link,
+                strings.pick("Mobile Connection", "Mobil Ba�Ylant�", "Mobile Connection"),
+                false,
+                |ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.settings.remote_enabled,
+                            strings.pick(
+                                "Enable remote control from PC",
+                                "PC'den uzaktan y�netimi a�",
+                                "Enable remote control from PC",
+                            ),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.settings.remote_confirm_destructive,
+                            strings.pick(
+                                "Ask before destructive actions",
+                                "Y�k�c� i�Ylemlerde onay iste",
+                                "Ask before destructive actions",
+                            ),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.settings.remote_allow_wan,
+                            strings.pick(
+                                "Allow internet (Tailscale) access",
+                                "�nternet (Tailscale) eri�Yimine izin ver",
+                                "Allow internet (Tailscale) access",
+                            ),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Port").size(10.5).color(muted(ui)));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.settings.remote_port)
+                                    .range(1024..=65535),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    if !self.settings.remote_enabled && !remote.enabled {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Remote control is off.",
+                                "Uzaktan y�netim kapal�.",
+                                "Remote control is off.",
+                            ))
+                            .size(10.0)
+                            .color(muted(ui)),
+                        );
+                        return;
+                    }
+
+                    if let Some(error) = &remote.last_error {
+                        ui.label(RichText::new(error).size(10.0).color(theme::danger(ui)));
+                    }
+                    if remote.running {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                strings.pick("Listening on port", "Dinlenen port", "Listening on port"),
+                                remote.port
+                            ))
+                            .size(10.5)
+                            .color(theme::success(ui)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Starting...",
+                                "Ba�Ylat�l�yor...",
+                                "Starting...",
+                            ))
+                            .size(10.5)
+                            .color(theme::warning(ui)),
+                        );
+                    }
+                    if !remote.lan_addrs.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                strings.pick("Address", "Adres", "Address"),
+                                remote.lan_addrs.join("  �  ")
+                            ))
+                            .size(10.0)
+                            .color(muted(ui)),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    if let Some(code) = &remote.pair_code {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(strings.pick(
+                                    "Pairing code:",
+                                    "E�Yle�Ytirme kodu:",
+                                    "Pairing code:",
+                                ))
+                                .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(code)
+                                    .size(20.0)
+                                    .strong()
+                                    .color(accent(ui)),
+                            );
+                            ui.label(
+                                RichText::new(format!("({}s)", remote.pair_seconds_left))
+                                    .size(9.0)
+                                    .color(muted(ui)),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "No active pairing code.",
+                                "Aktif e�Yle�Ytirme kodu yok.",
+                                "No active pairing code.",
+                            ))
+                            .size(10.0)
+                            .color(muted(ui)),
+                        );
+                    }
+                    if ui
+                        .button(strings.pick(
+                            "New pairing code",
+                            "Yeni e�Yle�Ytirme kodu",
+                            "New pairing code",
+                        ))
+                        .clicked()
+                    {
+                        crate::remote::rotate_pair_code();
+                    }
+
+                    if !remote.devices.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Paired PCs",
+                                "E�Yle�Yen PC'ler",
+                                "Paired PCs",
+                            ))
+                            .size(11.0)
+                            .strong(),
+                        );
+                        for device in &remote.devices {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  �  {}  �  {}  �  {}",
+                                        device.name,
+                                        device.id,
+                                        device.created_at,
+                                        device.last_seen.as_deref().unwrap_or("-")
+                                    ))
+                                    .size(10.0),
+                                );
+                                let mut trusted = device.trusted;
+                                if ui
+                                    .checkbox(
+                                        &mut trusted,
+                                        strings.pick("trusted", "g�venilir", "trusted"),
+                                    )
+                                    .changed()
+                                {
+                                    crate::remote::set_device_trusted(&device.id, trusted);
+                                }
+                                if ui
+                                    .button(strings.pick("Revoke", "�ptal", "Revoke"))
+                                    .clicked()
+                                {
+                                    crate::remote::revoke_device(&device.id);
+                                }
+                            });
+                        }
+                    }
+
+                    if let Some(fingerprint) = &remote.fingerprint {
+                        ui.label(
+                            RichText::new(strings.pick(
+                                "Certificate fingerprint:",
+                                "Sertifika parmak izi:",
+                                "Certificate fingerprint:",
+                            ))
+                            .size(9.0)
+                            .color(muted(ui)),
+                        );
+                        ui.label(RichText::new(fingerprint).size(8.5).color(muted(ui)));
+                    }
+                    ui.label(
+                        RichText::new(format!("Server ID: {}", remote.server_id))
+                            .size(8.5)
+                            .color(muted(ui)),
+                    );
+                    ui.label(
+                        RichText::new(strings.pick(
+                            "Internet access: install Tailscale on both devices. The pairing code and certificate pinning still apply.",
+                            "�nternet eri�Yimi i�in iki cihaza da Tailscale kurun. E�Yle�Ytirme kodu ve sertifika sabitleme yine ge�Yerli.",
+                            "Internet access: install Tailscale on both devices.",
+                        ))
+                        .size(9.0)
+                        .color(muted(ui)),
+                    );
+                },
+            );
+        }
+
         if let Some(value) = preset {
             apply_preset(&mut self.settings, value);
             changed = true;
@@ -7184,6 +7425,39 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_secs(1));
+
+        // The PC can rewrite settings over the remote protocol. The service
+        // bumps the revision after every save, so reload the UI copy without
+        // waiting for an app restart. Local saves bump the revision too; the
+        // reloaded values are identical in that case.
+        #[cfg(target_os = "android")]
+        {
+            let remote_rev = crate::remote::settings_rev();
+            if remote_rev != self.settings_rev {
+                self.settings_rev = remote_rev;
+                let mut reloaded = crate::load_settings();
+                if reloaded.theme_mode == ThemeMode::HyperGlass {
+                    reloaded.theme_mode = ThemeMode::Dark;
+                }
+                self.settings = reloaded;
+                self.settings_dirty = false;
+                self.settings_dirty_at = None;
+                self.main_steam_id_text = if self.settings.auto_send_main_steam_id > 0 {
+                    self.settings.auto_send_main_steam_id.to_string()
+                } else {
+                    String::new()
+                };
+                self.proxy_pool_text = self.settings.proxy_pool.join("\n");
+                self.trade_url_text = self.settings.auto_send_main_trade_url.clone();
+                self.inventory_sell_strategy = self.settings.sell_strategy;
+                self.inventory_sell_offset = self.settings.sell_custom_offset;
+                self.last_theme = None;
+                push_log(
+                    &self.log,
+                    "Settings reloaded (changed on the phone or from the PC).",
+                );
+            }
+        }
 
         // `zoom_factor` multiplies the native device scale instead of replacing
         // `pixels_per_point`. Writing pixels_per_point directly fed the new

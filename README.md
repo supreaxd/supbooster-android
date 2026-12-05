@@ -32,6 +32,36 @@ Also included:
 - Credentials are encrypted at rest with an app-local ChaCha20-Poly1305 key
   (`files/config/secret.key`).
 - SAF import/export for config, logs and CSV reports.
+- Optional **Mobile Connection** server: the PC app can mirror and edit every
+  setting, list/start/stop accounts, tail logs and import accounts. Off by
+  default; see below.
+
+## Mobile Connection (remote control)
+
+The phone can act as the source of truth for the desktop SupBoost app. Enable
+**Settings → Mobile Connection → Enable remote control from PC**; the card then
+shows the port, LAN/USB/Tailscale addresses, a six-digit pairing code and every
+paired PC.
+
+- Transport: TLS 1.2+ over TCP. The phone generates a self-signed certificate
+  once and keeps it in `files/config/remote/`; the PC pins its SHA-256
+  fingerprint during pairing.
+- Pairing: six-digit one-time code (10 min TTL, five wrong attempts lock for
+  five minutes). The PC stores a 32-byte token, encrypted with the app-local
+  key, in `remote_devices.json`.
+- Works over Wi-Fi, USB tethering (`192.168.42.129`), ADB forward
+  (`adb forward tcp:8765 tcp:8765`) and Tailscale for internet access. There is
+  no Bluetooth transport in v1 because the desktop side has no usable BT path.
+- Settings are schema-driven: the phone describes all 90 fields in eight groups,
+  so new settings appear on the PC without a PC update. Secret fields
+  (`telegram_bot_token`, `discord_webhook_url`, `steam_web_api_key`,
+  `auto_send_main_trade_url`) are masked and never sent back.
+- Account import is one-way PC → phone (`accounts.add` with merge
+  `skip`/`replace`); passwords are write-only and never returned by
+  `accounts.list`.
+- Destructive actions require `confirm: true`. Each remote action is written to
+  the SupBoost audit log.
+- Protocol details and the method list: [`docs/remote-protocol.md`](docs/remote-protocol.md).
 
 ## Architecture
 
@@ -75,6 +105,11 @@ Also included:
   ticks continued.
 - Release build is signed and non-debuggable; updates install with
   `adb install -r` without losing app data.
+- Remote server end-to-end test (1.5.7): TLS handshake with the generated
+  certificate, pairing with a real code, token reconnect, `status.get`,
+  `accounts.list`, `settings.schema` (8 groups / 90 fields), `settings.get` /
+  `settings.put` (secret masking and `conflict` on a stale rev), `logs.tail`,
+  `accounts.action` stop/start and `system.info` all passed from a PC client.
 
 ### Inventory timing
 

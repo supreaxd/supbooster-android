@@ -727,6 +727,20 @@ pub struct AppSettings {
     pub scheduled_autosell_enabled: bool,
     #[serde(default = "default_sched_autosell_hour")]
     pub scheduled_autosell_hour: u8,
+
+    // --- Uzaktan yönetim (SupBoost Mobile Connection) ---
+    #[serde(default)]
+    pub remote_enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+    #[serde(default)]
+    pub remote_allow_wan: bool,
+    #[serde(default = "default_true")]
+    pub remote_confirm_destructive: bool,
+}
+
+fn default_remote_port() -> u16 {
+    8765
 }
 
 fn default_startup_delay_secs() -> u64 {
@@ -938,6 +952,10 @@ impl Default for AppSettings {
             scheduled_consolidate_hour: default_sched_consolidate_hour(),
             scheduled_autosell_enabled: false,
             scheduled_autosell_hour: default_sched_autosell_hour(),
+            remote_enabled: false,
+            remote_port: default_remote_port(),
+            remote_allow_wan: false,
+            remote_confirm_destructive: true,
         }
     }
 }
