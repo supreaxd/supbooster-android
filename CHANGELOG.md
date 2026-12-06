@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.6.2 (2026-12-06)
+### UI, reliability and PC export
+- **Cold start fixed:** the status bar height is pushed from `MainActivity`
+  during `onCreate` instead of calling into Java while `App::new` builds the
+  first frame. Launch no longer times out on a black screen (~200 ms measured).
+- **Floating dock:** rounded card hovering above the content, 48 dp touch
+  targets, 3x3 expanded grid that does not squeeze labels, and a **Hide tabs**
+  action to collapse it.
+- **Status bar:** the top bar reserves the system inset, so the clock and
+  battery icons stay visible and never overlap the header.
+- **Persistent hours:** `hours_boosted` and per-game `boosted_hours` are saved
+  every 5 minutes and when the service stops. Sub-hour totals render as
+  `N min`, so active accounts no longer show `0 hours` after a restart.
+- **Localized notifications:** channel name, title, starting text and the
+  Stop/Durdur/Стоп action follow EN/TR/RU. `nativeStart` runs off the service
+  main thread so the foreground notification appears immediately.
+- **Drop scan and values:** the badges request now sends the account's
+  `steamLoginSecure` session, and the parser matches the full `badge_title`
+  class and collapses `&nbsp;`/tabs. Drop rows show an estimated USD value and
+  the section header shows the total.
+- **Export to PC:** new button beside **Import from PC** sends this phone's
+  accounts (session tokens, Guard secrets, games) via `accounts.import`.
+  Passwords are never sent; a PC running 1.5.5+ is required.
+
 ## v1.6.1 (2026-12-06)
 ### Phone ⇄ phone account transfer
 - **`accounts.transfer` on the phone server:** a paired device can now pull

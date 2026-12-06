@@ -91,6 +91,12 @@ As of **v1.6.1** the phone's own server exposes the same `accounts.transfer`
 method, so two phones can transfer accounts to each other (both devices must run
 1.6.1 or newer).
 
+**Account transfer (phone → PC, 1.6.2 / desktop 1.5.5):** the PC tab also has
+**Export to PC**, which sends this phone's accounts with their Steam session
+tokens, Guard secrets and game lists to a paired PC via the new
+`accounts.import` method. The PC adopts them and starts boosting without a
+password ever being transmitted.
+
 ## Architecture
 
 - `core/src/steam.rs` logs in with the stored refresh token
