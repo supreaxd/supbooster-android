@@ -48,8 +48,8 @@ android {
         applicationId = "com.supreaxd.supbooster"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10602
-        versionName = "1.6.2"
+        versionCode = 10603
+        versionName = "1.6.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -754,74 +754,171 @@ impl App {
                     ui.set_width((dock_width - 12.0).max(1.0));
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let spacing = ui.spacing().item_spacing.x;
-
                     // The dock is built inside a horizontal parent, so reset the
                     // layout: rows must stack vertically, not run off to the
                     // right when the tab grid is expanded.
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-
-        if self.nav_expanded {
-            // A thin collapse strip keeps the full grid one tap away while
-            // giving the content more room again.
-            let (rect, response) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::click());
-            let color = if response.hovered() { accent } else { idle };
-            let text = strings.pick("Hide tabs", "Sekmeleri gizle", "Скрыть вкладки");
-            let font = egui::FontId::proportional(9.5);
-            let galley = ui.fonts(|fonts| fonts.layout_no_wrap(text.to_owned(), font, color));
-            let total = 13.0 + 4.0 + galley.size().x;
-            let left = rect.center().x - total * 0.5;
-            let icon_rect = egui::Rect::from_min_size(
-                egui::pos2(left, rect.center().y - 6.5),
-                egui::Vec2::splat(13.0),
-            );
-            icons::paint(ui, Icon::ChevronDown, icon_rect, color);
-            ui.painter().galley(
-                egui::pos2(left + 17.0, rect.center().y - galley.size().y * 0.5),
-                galley,
-                color,
-            );
-            if response.clicked() {
-                self.nav_expanded = false;
-            }
-            ui.add_space(2.0);
-        }
-
-        if self.nav_expanded {
-            // Three rows of three: nine labelled tabs never overflow the panel,
-            // even at the largest UI scale.
-            let cols = 3.0;
-            let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
-            for row in entries.chunks(3) {
-                ui.horizontal(|ui| {
-                    for (tab, icon_kind, label) in row {
-                        let response = icons::nav_button(
-                            ui,
-                            width,
-                            theme::TOUCH_MIN,
-                            *icon_kind,
-                            label,
-                            self.tab == *tab,
-                            accent,
-                            idle,
+                        // Soft 0.3 s height/fade transition between the compact
+                        // row and the 3x3 grid.
+                        let t = ui.ctx().animate_bool_with_time(
+                            egui::Id::new("supboost_dock_expand"),
+                            self.nav_expanded,
+                            0.3,
                         );
-                        if response.clicked() {
-                            self.tab = *tab;
+                        let row_gap = ui.spacing().item_spacing.y;
+                        let collapsed_h = theme::TOUCH_MIN;
+                        let expanded_h =
+                            16.0 + 2.0 + 3.0 * theme::TOUCH_MIN + 2.0 * row_gap;
+                        let inner_h = collapsed_h + (expanded_h - collapsed_h) * t;
+                        let area = ui
+                            .allocate_exact_size(
+                                egui::vec2(ui.available_width(), inner_h),
+                                egui::Sense::hover(),
+                            )
+                            .0;
+
+                        if t < 1.0 {
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt("dock_collapsed")
+                                    .max_rect(area)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child.set_clip_rect(child.clip_rect().intersect(area));
+                            // Fade the compact row out quickly so the two
+                            // layouts do not visibly overlap mid-transition.
+                            child.multiply_opacity((1.0 - t * 2.5).clamp(0.0, 1.0));
+                            self.dock_collapsed(
+                                &mut child,
+                                &entries,
+                                strings,
+                                accent,
+                                idle,
+                                !self.nav_expanded,
+                            );
                         }
-                    }
+                        if t > 0.0 {
+                            let reveal = egui::Rect::from_min_size(
+                                area.min,
+                                egui::vec2(area.width(), expanded_h * t),
+                            );
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt("dock_expanded")
+                                    .max_rect(area)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child.set_clip_rect(child.clip_rect().intersect(reveal));
+                            child.multiply_opacity((t * 1.6).clamp(0.0, 1.0));
+                            self.dock_expanded(
+                                &mut child,
+                                &entries,
+                                strings,
+                                accent,
+                                idle,
+                                self.nav_expanded,
+                            );
+                        }
+                    });
                 });
+        });
+
+        // The system navigation bar already insets the window; keep only a
+        // small gap so the dock still floats above it.
+        ui.add_space(10.0);
+    }
+
+    fn dock_collapsed(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[(Tab, Icon, &str)],
+        strings: &Strings,
+        accent: Color32,
+        idle: Color32,
+        interactive: bool,
+    ) {
+        // Collapsed: the four most-used tabs stay pinned, plus one button
+        // that opens the full grid.
+        let primary = [Tab::Dashboard, Tab::Drops, Tab::Inventory, Tab::Accounts];
+        let spacing = ui.spacing().item_spacing.x;
+        let cols = 5.0;
+        let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
+        ui.horizontal(|ui| {
+            for (tab, icon_kind, label) in
+                entries.iter().filter(|(tab, _, _)| primary.contains(tab))
+            {
+                let response = icons::nav_button(
+                    ui,
+                    width,
+                    theme::TOUCH_MIN,
+                    *icon_kind,
+                    label,
+                    self.tab == *tab,
+                    accent,
+                    idle,
+                );
+                if response.clicked() && interactive {
+                    self.tab = *tab;
+                }
             }
-        } else {
-            // Collapsed: the four most-used tabs stay pinned, plus one button
-            // that opens the full grid.
-            let primary = [Tab::Dashboard, Tab::Drops, Tab::Inventory, Tab::Accounts];
-            let cols = 5.0;
-            let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
+            let response = icons::nav_button(
+                ui,
+                width,
+                theme::TOUCH_MIN,
+                Icon::ChevronUp,
+                strings.pick("All", "Tümü", "Все"),
+                false,
+                accent,
+                idle,
+            );
+            if response.clicked() && interactive {
+                self.nav_expanded = true;
+            }
+        });
+    }
+
+    fn dock_expanded(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[(Tab, Icon, &str)],
+        strings: &Strings,
+        accent: Color32,
+        idle: Color32,
+        interactive: bool,
+    ) {
+        // A thin collapse strip keeps the full grid one tap away while
+        // giving the content more room again.
+        let (rect, response) = ui
+            .allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::click());
+        let color = if response.hovered() { accent } else { idle };
+        let text = strings.pick("Hide tabs", "Sekmeleri gizle", "Скрыть вкладки");
+        let font = egui::FontId::proportional(9.5);
+        let galley = ui.fonts(|fonts| fonts.layout_no_wrap(text.to_owned(), font, color));
+        let total = 13.0 + 4.0 + galley.size().x;
+        let left = rect.center().x - total * 0.5;
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(left, rect.center().y - 6.5),
+            egui::Vec2::splat(13.0),
+        );
+        icons::paint(ui, Icon::ChevronDown, icon_rect, color);
+        ui.painter().galley(
+            egui::pos2(left + 17.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+        if response.clicked() && interactive {
+            self.nav_expanded = false;
+        }
+        ui.add_space(2.0);
+
+        // Three rows of three: nine labelled tabs never overflow the panel,
+        // even at the largest UI scale.
+        let spacing = ui.spacing().item_spacing.x;
+        let cols = 3.0;
+        let width = ((ui.available_width() - spacing * (cols - 1.0)) / cols).max(1.0);
+        for row in entries.chunks(3) {
             ui.horizontal(|ui| {
-                for (tab, icon_kind, label) in
-                    entries.iter().filter(|(tab, _, _)| primary.contains(tab))
-                {
+                for (tab, icon_kind, label) in row {
                     let response = icons::nav_button(
                         ui,
                         width,
@@ -832,32 +929,12 @@ impl App {
                         accent,
                         idle,
                     );
-                    if response.clicked() {
+                    if response.clicked() && interactive {
                         self.tab = *tab;
                     }
                 }
-                let response = icons::nav_button(
-                    ui,
-                    width,
-                    theme::TOUCH_MIN,
-                    Icon::ChevronUp,
-                    strings.pick("All", "Tümü", "Все"),
-                    false,
-                    accent,
-                    idle,
-                );
-                if response.clicked() {
-                    self.nav_expanded = true;
-                }
             });
         }
-                    });
-                });
-        });
-
-        // The system navigation bar already insets the window; keep only a
-        // small gap so the dock still floats above it.
-        ui.add_space(10.0);
     }
 
     fn add_account_section(&mut self, ui: &mut egui::Ui, strings: &Strings) {
@@ -7788,7 +7865,7 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin {
                         left: 12.0,
                         right: 12.0,
-                        top: 8.0 + self.status_bar_dp,
+                        top: 14.0 + self.status_bar_dp,
                         bottom: 8.0,
                     }),
             )

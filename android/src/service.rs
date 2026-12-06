@@ -150,7 +150,7 @@ pub fn start(files_dir: String) {
     // the last config save (usually 0) after every restart.
     std::thread::spawn(|| {
         while RUNNING.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(300));
+            std::thread::sleep(Duration::from_secs(120));
             if RUNNING.load(Ordering::SeqCst) {
                 persist_hours();
             }
@@ -755,7 +755,9 @@ fn persist_account(account: Account) -> Result<(), String> {
 
 /// Merges live boost hours into the on-disk config. Only the counters are
 /// touched, so a remote settings change saved in parallel is not overwritten.
-fn persist_hours() {
+/// Writes the live boost hours to the config immediately. Called periodically
+/// and from `MainActivity.onPause` so leaving the app never loses progress.
+pub(crate) fn persist_hours() {
     let runtime = match accounts().lock() {
         Ok(list) => list.clone(),
         Err(_) => return,

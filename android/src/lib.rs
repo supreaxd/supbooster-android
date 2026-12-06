@@ -1035,6 +1035,15 @@ pub extern "system" fn Java_com_supreaxd_supbooster_MainActivity_nativeStatusBar
 
 #[cfg(target_os = "android")]
 #[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_MainActivity_nativePersistHours(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    crate::service::persist_hours();
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
 pub extern "system" fn Java_com_supreaxd_supbooster_BoosterService_nativeStart(
     mut env: jni::JNIEnv,
     class: jni::objects::JClass,

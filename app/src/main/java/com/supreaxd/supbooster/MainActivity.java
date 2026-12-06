@@ -30,6 +30,19 @@ public class MainActivity extends NativeActivity {
     private static String pendingExportName = null;
 
     static native void nativeStatusBarHeight(float dp);
+    static native void nativePersistHours();
+
+    @Override
+    protected void onPause() {
+        // Persist live boost hours as soon as the app leaves the foreground so
+        // that killing the process cannot reset them to the last periodic save.
+        try {
+            nativePersistHours();
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to persist boost hours", error);
+        }
+        super.onPause();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

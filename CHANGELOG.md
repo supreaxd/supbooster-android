@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.3 (2026-12-06)
+### Dock animation, hour persistence and spacing
+- **Soft dock animation:** opening and closing the floating dock now animates
+  the height and fades the two layouts over 0.3 s, so the compact row unfolds
+  into the 3x3 grid instead of snapping. The collapsed row fades out quickly to
+  avoid a double image; taps are ignored for the outgoing layout.
+- **Boost hours survive exiting the app:** `hours_boosted` and each game's
+  `boosted_hours` are also flushed from `MainActivity.onPause`, and the periodic
+  save interval is now 2 minutes. Force-stopping the process after leaving the
+  app keeps the exact per-account totals instead of resetting them.
+- **Top bar spacing:** the status bar inset gained 6 dp, so the clock and
+  battery icons no longer touch the SupBoost header on devices with taller
+  status bars.
+
 ## v1.6.2 (2026-12-06)
 ### UI, reliability and PC export
 - **Cold start fixed:** the status bar height is pushed from `MainActivity`
