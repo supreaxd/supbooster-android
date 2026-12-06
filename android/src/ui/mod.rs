@@ -8,7 +8,7 @@
 //! - the bottom bar switches between Dashboard / Drops / Inventory / Trade /
 //!   Settings, and the settings page keeps the desktop theme editor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -132,6 +132,7 @@ type ThemeSignature = (ThemeMode, [u8; 3], [u8; 3], [u8; 3], bool);
 
 pub struct App {
     controller: Option<ServiceController>,
+    status_bar_dp: f32,
     tab: Tab,
     nav_expanded: bool,
     settings: AppSettings,
@@ -214,8 +215,13 @@ impl App {
         let initial_sell_strategy = settings.sell_strategy;
         let initial_sell_offset = settings.sell_custom_offset;
 
+        // MainActivity publishes the status bar height before the first frame,
+        // so no JNI round trip is needed while the UI thread is starting up.
+        let status_bar_dp = crate::status_bar_inset_dp();
+
         Self {
             controller,
+            status_bar_dp,
             tab: Tab::Dashboard,
             nav_expanded: false,
             settings,
@@ -723,8 +729,6 @@ impl App {
 
         // A floating dock: inset from the screen edges, rounded, with a soft
         // shadow, so the navigation reads as a card hovering over the content.
-        let scale = self.settings.ui_scale.clamp(0.8, 1.5);
-        let system_bar = 48.0 / scale;
         let side = 10.0;
         let dock_width = (ui.available_width() - side * 2.0).max(1.0);
 
@@ -751,6 +755,11 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let spacing = ui.spacing().item_spacing.x;
+
+                    // The dock is built inside a horizontal parent, so reset the
+                    // layout: rows must stack vertically, not run off to the
+                    // right when the tab grid is expanded.
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
 
         if self.nav_expanded {
             // A thin collapse strip keeps the full grid one tap away while
@@ -842,12 +851,13 @@ impl App {
                 }
             });
         }
-
+                    });
                 });
         });
 
-        // Keep the floating dock above the Android system navigation bar.
-        ui.add_space(system_bar + 8.0);
+        // The system navigation bar already insets the window; keep only a
+        // small gap so the dock still floats above it.
+        ui.add_space(10.0);
     }
 
     fn add_account_section(&mut self, ui: &mut egui::Ui, strings: &Strings) {
@@ -1412,7 +1422,7 @@ impl App {
 
         ui.add_space(8.0);
         let accounts_text = format!("{} {}", accounts.len(), strings.accounts_title);
-        let hours_text = format!("{total_hours:.1} {}", strings.hours_unit);
+        let hours_text = format_hours(total_hours, strings);
         let items_text = format!("{total_items} {}", strings.pick("items", "eşya", "предм."));
         let cards_text = format!("{total_cards} {}", strings.pick("cards", "kart", "карт"));
         ui.horizontal_wrapped(|ui| {
@@ -1778,7 +1788,7 @@ impl App {
                                 },
                             );
                             ui.label(
-                                RichText::new(format!("{:.1}h", account.hours_boosted))
+                                RichText::new(short_hours(account.hours_boosted))
                                     .size(9.5)
                                     .color(muted(ui)),
                             );
@@ -2117,7 +2127,7 @@ impl App {
                     icons::label_inline(
                         ui,
                         Icon::Clock,
-                        &format!("{:.1} {}", detail.hours_boosted, strings.hours_unit),
+                        &format_hours(detail.hours_boosted, strings),
                         11.0,
                         ui.visuals().text_color(),
                     );
@@ -3002,6 +3012,65 @@ impl App {
         let current_games = crate::account_detail(selected_id)
             .map(|detail| detail.games)
             .unwrap_or_default();
+        let currency = self.settings.display_currency;
+
+        // Steam does not expose a per-game figure, so estimate it from the
+        // prices already cached for this account's trading cards of that game.
+        let mut price_by_game: HashMap<String, (f64, u32)> = HashMap::new();
+        let mut card_price_sum = 0.0_f64;
+        let mut card_price_count = 0_u32;
+        for item in crate::inventory_items(steam_id) {
+            if let Some(price) = item.market_price {
+                if price > 0.0 {
+                    if item.app_id == 753 {
+                        card_price_sum += price;
+                        card_price_count += 1;
+                    }
+                    let entry = price_by_game
+                        .entry(item.game_name.to_lowercase())
+                        .or_insert((0.0, 0));
+                    entry.0 += price;
+                    entry.1 += 1;
+                }
+            }
+        }
+        // When a game has no owned cards yet, fall back to this account's
+        // average card price (and then the fleet average) so the estimate is
+        // still shown instead of a blank row.
+        let account_card_avg = (card_price_count > 0)
+            .then(|| card_price_sum / f64::from(card_price_count));
+        let fallback_card_avg = account_card_avg.or_else(|| {
+            let mut sum = 0.0_f64;
+            let mut count = 0_u32;
+            for account in &accounts {
+                for item in crate::inventory_items(account.steam_id) {
+                    if item.app_id == 753 {
+                        if let Some(price) = item.market_price {
+                            if price > 0.0 {
+                                sum += price;
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (count > 0).then(|| sum / f64::from(count))
+        });
+        let estimate_for = |name: &str, remaining: u32| -> Option<f64> {
+            let cards = f64::from(remaining);
+            price_by_game
+                .get(&name.to_lowercase())
+                .map(|(sum, count)| (sum / f64::from(*count)) * cards)
+                .or_else(|| fallback_card_avg.map(|avg| avg * cards))
+        };
+        let total_estimate: f64 = drops
+            .iter()
+            .filter_map(|drop| estimate_for(&drop.name, drop.remaining_cards))
+            .sum();
+        let priced_games = drops
+            .iter()
+            .filter(|drop| estimate_for(&drop.name, drop.remaining_cards).is_some())
+            .count();
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -3200,6 +3269,15 @@ impl App {
                             muted(ui),
                         );
                     }
+                    if priced_games > 0 {
+                        icons::label_inline(
+                            ui,
+                            Icon::Coin,
+                            &format!("≈ {}", currency.format_usd(total_estimate)),
+                            10.5,
+                            theme::success(ui),
+                        );
+                    }
                 });
 
                 if drops.is_empty() {
@@ -3261,6 +3339,15 @@ impl App {
                                 .size(10.5)
                                 .color(theme::warning(ui)),
                             );
+                            if let Some(value) =
+                                estimate_for(&drop.name, drop.remaining_cards)
+                            {
+                                ui.label(
+                                    RichText::new(format!("≈ {}", currency.format_usd(value)))
+                                        .size(10.5)
+                                        .color(theme::success(ui)),
+                                );
+                            }
                         });
                     }
                 }
@@ -5034,7 +5121,7 @@ impl App {
                     ui,
                     card_width,
                     Icon::Clock,
-                    &format!("{total_hours:.0}h"),
+                    &short_hours(total_hours),
                     strings.pick("Total hours", "Toplam saat", "Часы"),
                     accent(ui),
                 );
@@ -7698,7 +7785,12 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::none()
                     .fill(panel_fill)
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                    .inner_margin(egui::Margin {
+                        left: 12.0,
+                        right: 12.0,
+                        top: 8.0 + self.status_bar_dp,
+                        bottom: 8.0,
+                    }),
             )
             .show(ctx, |ui| self.top_bar(ui, &strings));
 
@@ -7834,6 +7926,29 @@ fn muted(ui: &egui::Ui) -> Color32 {
         .override_text_color
         .unwrap_or_else(|| ui.visuals().text_color());
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 165)
+}
+
+/// Human friendly duration. Under one hour shows minutes so a freshly started
+/// account does not look stuck at "0.0 hours".
+fn format_hours(hours: f64, strings: &Strings) -> String {
+    if !hours.is_finite() || hours <= 0.0 {
+        return "0 min".to_string();
+    }
+    if hours < 1.0 {
+        return format!("{} min", (hours * 60.0).round().max(1.0) as u32);
+    }
+    format!("{hours:.1} {}", strings.hours_unit)
+}
+
+fn short_hours(hours: f64) -> String {
+    if !hours.is_finite() || hours <= 0.0 {
+        return "0m".to_string();
+    }
+    if hours < 1.0 {
+        format!("{}m", (hours * 60.0).round().max(1.0) as u32)
+    } else {
+        format!("{hours:.1}h")
+    }
 }
 
 fn push_log(log: &Arc<Mutex<Vec<String>>>, line: impl Into<String>) {
@@ -8128,7 +8243,7 @@ fn account_card(ui: &mut egui::Ui, account: &crate::AccountRow, strings: &String
                 icons::label_inline(
                     ui,
                     Icon::Clock,
-                    &format!("{:.1} {}", account.hours_boosted, strings.hours_unit),
+                    &format_hours(account.hours_boosted, strings),
                     11.0,
                     muted(ui),
                 );

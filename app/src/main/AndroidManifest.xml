@@ -17,7 +17,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="SupBoost"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="false">
 
         <activity

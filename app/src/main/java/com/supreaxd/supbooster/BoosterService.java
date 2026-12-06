@@ -32,7 +32,9 @@ public class BoosterService extends Service {
     static native void nativeImportResult(boolean success, String message);
 
     private PowerManager.WakeLock wakeLock;
-    private WifiManager.WifiLock wifiLock;    private final Handler handler = new Handler(Looper.getMainLooper());
+    private WifiManager.WifiLock wifiLock;
+    private String language = "en";
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable updater = new Runnable() {
         @Override
         public void run() {
@@ -45,8 +47,10 @@ public class BoosterService extends Service {
     public void onCreate() {
         super.onCreate();
         Notifications.setContext(this);
+        language = Notifications.readLanguage(this);
+        Notifications.setLanguage(language);
         createNotificationChannel();
-        startForeground(NOTIFICATION_ID, buildNotification("Başlatılıyor…"));
+        startForeground(NOTIFICATION_ID, buildNotification(Notifications.startingText(language)));
 
         PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         if (powerManager != null) {
@@ -66,8 +70,14 @@ public class BoosterService extends Service {
         }
 
         Log.i(TAG, "Starting native worker");
-        nativeStart(getFilesDir().getAbsolutePath());
-        handler.post(updater);
+        // Loading the config and decrypting credentials must not block the
+        // service main thread: the notification appears immediately and a large
+        // config cannot trigger an ANR during startup.
+        final String filesDir = getFilesDir().getAbsolutePath();
+        new Thread(() -> {
+            nativeStart(filesDir);
+            handler.post(updater);
+        }, "SupBoostWorkerStart").start();
     }
 
     @Override
@@ -100,17 +110,7 @@ public class BoosterService extends Service {
     }
 
     private void createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    "SupBoost arka plan",
-                    NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription("Steam boosting servisi");
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) {
-                manager.createNotificationChannel(channel);
-            }
-        }
+        Notifications.syncForegroundChannel(this, language);
     }
 
     private Notification buildNotification(String text) {
@@ -128,7 +128,7 @@ public class BoosterService extends Service {
 
         Notification.Action stopAction = new Notification.Action.Builder(
                 Icon.createWithResource(this, android.R.drawable.ic_media_pause),
-                "Durdur",
+                Notifications.stopActionLabel(language),
                 stopPending).build();
 
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
@@ -136,7 +136,7 @@ public class BoosterService extends Service {
                 : new Notification.Builder(this);
 
         return builder
-                .setContentTitle("SupBoost çalışıyor")
+                .setContentTitle(Notifications.serviceTitle(language))
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentIntent(openPending)
@@ -146,6 +146,11 @@ public class BoosterService extends Service {
     }
 
     private void updateNotification(String text) {
+        String current = Notifications.getLanguage();
+        if (!current.equals(language)) {
+            language = current;
+            Notifications.syncForegroundChannel(this, language);
+        }
         NotificationManager manager =
                 (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (manager != null) {

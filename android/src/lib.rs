@@ -3,6 +3,9 @@
 use supbooster_core::data::{ActiveDropGame, AppSettings};
 
 #[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(target_os = "android")]
 mod notify;
 #[cfg(target_os = "android")]
 mod remote;
@@ -993,6 +996,41 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, Some(controller))))),
     )
     .unwrap();
+}
+
+#[cfg(target_os = "android")]
+static STATUS_BAR_DP: AtomicU32 = AtomicU32::new(0);
+
+/// Height of the Android status bar in dp, pushed from `MainActivity` during
+/// `onCreate`. Reading it from Java on the UI thread avoids a JNI round trip on
+/// the render thread, which delayed the first frame on cold start.
+pub(crate) fn status_bar_inset_dp() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        let value = f32::from_bits(STATUS_BAR_DP.load(Ordering::Relaxed));
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            28.0
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_supreaxd_supbooster_MainActivity_nativeStatusBarHeight(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    dp: jni::sys::jfloat,
+) {
+    let value = dp as f32;
+    if value.is_finite() && value > 0.0 && value < 120.0 {
+        STATUS_BAR_DP.store(value.to_bits(), Ordering::Relaxed);
+    }
 }
 
 #[cfg(target_os = "android")]

@@ -383,8 +383,19 @@ pub async fn fetch_active_drops(steam_id: u64, proxy_url: Option<String>) -> Vec
     );
     let referer = format!("https://steamcommunity.com/profiles/{}/", steam_id);
 
-    let req1 = client.get(&badges_url).header("Referer", &referer);
-    let req2 = direct_client.get(&badges_url).header("Referer", &referer);
+    // The "card drops remaining" counter is only rendered for the account
+    // owner, so the badges page needs the same web session cookie as the
+    // inventory fetch. Without it the scan silently finds 0 games.
+    let cookie = resolve_inventory_cookie(steam_id, proxy_url.as_deref())
+        .await
+        .map(|(_, cookie)| cookie);
+
+    let mut req1 = client.get(&badges_url).header("Referer", &referer);
+    let mut req2 = direct_client.get(&badges_url).header("Referer", &referer);
+    if let Some(cookie) = cookie.as_deref() {
+        req1 = req1.header("Cookie", cookie);
+        req2 = req2.header("Cookie", cookie);
+    }
 
     let resp_res = if proxy_url.is_some() {
         match req1.send().await {
@@ -423,13 +434,20 @@ pub async fn fetch_active_drops(steam_id: u64, proxy_url: Option<String>) -> Vec
                         continue;
                     }
 
-                    // Extract game name
-                    let name = if let Some(title_idx) = r.find("badge_title") {
+                    // Extract game name. `badge_title` is also a prefix of
+                    // `badge_title_row` and `badge_title_stats`, and those come
+                    // first in game badge rows, so match the full class name.
+                    let name = if let Some(title_idx) = r.find("class=\"badge_title\"") {
                         let sub = &r[title_idx..];
                         if let Some(start) = sub.find('>') {
                             let inner = &sub[start + 1..];
                             if let Some(end) = inner.find('<') {
-                                inner[..end].trim().to_string()
+                                let text = inner[..end].trim();
+                                if text.is_empty() {
+                                    format!("AppID {}", app_id)
+                                } else {
+                                    text.to_string()
+                                }
                             } else {
                                 format!("AppID {}", app_id)
                             }
@@ -487,11 +505,18 @@ pub async fn fetch_active_drops(steam_id: u64, proxy_url: Option<String>) -> Vec
 }
 
 fn clean_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
+    // Badge titles contain `&nbsp;` plus long tab runs between the game name
+    // and the "View details" link. Collapse all whitespace so the name does
+    // not render with a huge gap (and so it can match inventory game names).
+    s.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 static INVENTORY_FETCH_GATE: OnceLock<tokio::sync::Mutex<Instant>> = OnceLock::new();

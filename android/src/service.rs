@@ -144,6 +144,18 @@ pub fn start(files_dir: String) {
     for account in &runtime_accounts {
         steam::start_boost(account.clone());
     }
+
+    // Android can kill the foreground service at any time. Without a periodic
+    // write, the in-memory `hours_boosted` counter would reset to the value of
+    // the last config save (usually 0) after every restart.
+    std::thread::spawn(|| {
+        while RUNNING.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(300));
+            if RUNNING.load(Ordering::SeqCst) {
+                persist_hours();
+            }
+        }
+    });
 }
 
 pub fn stop() {
@@ -152,6 +164,9 @@ pub fn stop() {
         log::info!("native worker already stopped");
         return;
     }
+
+    // Capture the final boost hours before the workers go away.
+    persist_hours();
 
     let runtime_accounts = accounts().lock().unwrap().clone();
     for account in runtime_accounts {
@@ -738,7 +753,70 @@ fn persist_account(account: Account) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads the Steam library (badges pages) for one account in the background.
+/// Merges live boost hours into the on-disk config. Only the counters are
+/// touched, so a remote settings change saved in parallel is not overwritten.
+fn persist_hours() {
+    let runtime = match accounts().lock() {
+        Ok(list) => list.clone(),
+        Err(_) => return,
+    };
+    if runtime.is_empty() {
+        return;
+    }
+
+    // Snapshot before taking the config lock to avoid any lock-order inversion
+    // with `persist_account` or the remote server.
+    let mut snapshots = Vec::new();
+    for arc in runtime {
+        if let Ok(account) = arc.lock() {
+            snapshots.push((
+                account.id,
+                account.hours_boosted,
+                account
+                    .games
+                    .iter()
+                    .map(|game| (game.app_id, game.boosted_hours))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+    }
+
+    let _guard = config_write_lock().lock().unwrap();
+    let mut config = AppConfig::load();
+    let mut changed = false;
+    for (id, hours, games) in snapshots {
+        let Some(slot) = config.accounts.iter_mut().find(|account| account.id == id) else {
+            continue;
+        };
+        if (slot.hours_boosted - hours).abs() > f64::EPSILON {
+            slot.hours_boosted = hours;
+            changed = true;
+        }
+        for game in slot.games.iter_mut() {
+            if let Some((_, boosted)) = games.iter().find(|(app_id, _)| *app_id == game.app_id) {
+                if (game.boosted_hours - boosted).abs() > f64::EPSILON {
+                    game.boosted_hours = *boosted;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    config.save();
+
+    #[cfg(target_os = "android")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            AppConfig::config_path(),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
+    let _ = std::fs::remove_file(AppConfig::config_path().with_extension("bak"));
+}
+
 pub fn refresh_owned_games(id: u64) {
     if BUSY_GAMES.swap(true, Ordering::SeqCst) {
         return;

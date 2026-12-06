@@ -494,6 +494,27 @@ impl PcView {
                     json!({}),
                 ));
             }
+            if ui
+                .button(strings.pick("Export to PC", "PC'ye aktar", "Экспортировать на ПК"))
+                .clicked()
+            {
+                let transfer = crate::service::accounts_transfer(None);
+                let accounts = transfer
+                    .get("accounts")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                self.pending_confirm = Some((
+                    strings
+                        .pick(
+                            "Copy this phone's Steam accounts (session tokens) to the PC? Passwords are never sent.",
+                            "Bu telefondaki Steam hesapları (oturum anahtarları) PC'ye kopyalansın mı? Şifreler asla gönderilmez.",
+                            "Скопировать аккаунты Steam (токены сессии) с этого телефона на ПК? Пароли не отправляются.",
+                        )
+                        .to_string(),
+                    "accounts.import".to_string(),
+                    json!({"accounts": accounts}),
+                ));
+            }
             ui.label(
                 RichText::new(strings.pick(
                     "Uses the PC's saved Steam session, so no password is needed.",
@@ -1220,6 +1241,30 @@ impl PcView {
                     ),
                 };
                 self.notice = Some((true, message));
+                self.refresh_status();
+            }
+            "accounts.import" => {
+                let imported = result.get("imported").and_then(Value::as_u64).unwrap_or(0);
+                let updated = result.get("updated").and_then(Value::as_u64).unwrap_or(0);
+                let skipped = result.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+                let errors = result
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|list| list.len())
+                    .unwrap_or(0);
+                let message = match supbooster_core::data::get_global_settings().language {
+                    Language::Turkish => format!(
+                        "PC'ye aktarım: {imported} yeni, {updated} güncellendi, {skipped} atlandı, {errors} hata."
+                    ),
+                    Language::Russian => format!(
+                        "Экспорт на ПК: {imported} новых, {updated} обновлено, {skipped} пропущено, {errors} ошибок."
+                    ),
+                    Language::English => format!(
+                        "Exported to PC: {imported} new, {updated} updated, {skipped} skipped, {errors} errors."
+                    ),
+                };
+                self.notice = Some((errors == 0, message));
+                self.send("accounts.list", json!({}));
                 self.refresh_status();
             }
             "settings.schema" => {

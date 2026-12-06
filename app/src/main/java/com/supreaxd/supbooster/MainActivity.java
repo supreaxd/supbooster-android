@@ -29,9 +29,19 @@ public class MainActivity extends NativeActivity {
     private static String pendingExportText = null;
     private static String pendingExportName = null;
 
+    static native void nativeStatusBarHeight(float dp);
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // The native surface is drawn edge-to-edge, so tell Rust how much room
+        // the status bar needs before the first frame is rendered.
+        try {
+            nativeStatusBarHeight(statusBarHeightDp(this));
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to publish the status bar height", error);
+        }
 
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
@@ -98,6 +108,24 @@ public class MainActivity extends NativeActivity {
         } catch (Exception e) {
             Log.e(TAG, "Unable to open battery settings", e);
         }
+    }
+
+    /** Returns the status bar height in dp; 0 when unknown. */
+    public static float statusBarHeightDp(Context context) {
+        try {
+            int id = context.getResources()
+                    .getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) {
+                float density = context.getResources().getDisplayMetrics().density;
+                if (density > 0.0f) {
+                    int px = context.getResources().getDimensionPixelSize(id);
+                    return px / density;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to read the status bar height", e);
+        }
+        return 0.0f;
     }
 
     /** Returns true when Android still restricts the app in the background. */
