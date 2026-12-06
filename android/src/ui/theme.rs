@@ -177,3 +177,40 @@ pub fn warning(ui: &Ui) -> Color32 {
         Color32::from_rgb(146, 96, 8)
     }
 }
+
+// --- Mobile design tokens -------------------------------------------------
+// A small, shared scale keeps every screen consistent: 4pt spacing steps,
+// large rounded cards, and touch targets that stay above the 48dp guidance.
+
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_S: f32 = 8.0;
+pub const SPACE_M: f32 = 12.0;
+pub const SPACE_L: f32 = 16.0;
+
+pub const RADIUS_CARD: f32 = 16.0;
+pub const RADIUS_DOCK: f32 = 24.0;
+pub const TOUCH_MIN: f32 = 48.0;
+
+pub const FONT_CAPTION: f32 = 10.5;
+pub const FONT_BODY: f32 = 12.5;
+pub const FONT_TITLE: f32 = 15.0;
+
+/// The floating dock surface: one step lighter than the panel in dark mode,
+/// one step darker in light mode, so it reads as a card above the content.
+pub fn dock_fill(ui: &Ui) -> Color32 {
+    let base = ui.visuals().panel_fill;
+    let delta = if ui.visuals().dark_mode { 16 } else { -10 };
+    Color32::from_rgb(
+        (i32::from(base.r()) + delta).clamp(0, 255) as u8,
+        (i32::from(base.g()) + delta).clamp(0, 255) as u8,
+        (i32::from(base.b()) + delta).clamp(0, 255) as u8,
+    )
+}
+
+pub fn dock_border(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(16, 20, 26, 26)
+    }
+}

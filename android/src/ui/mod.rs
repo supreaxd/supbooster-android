@@ -721,9 +721,36 @@ impl App {
             ),
         ];
 
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let spacing = ui.spacing().item_spacing.x;
+        // A floating dock: inset from the screen edges, rounded, with a soft
+        // shadow, so the navigation reads as a card hovering over the content.
+        let scale = self.settings.ui_scale.clamp(0.8, 1.5);
+        let system_bar = 48.0 / scale;
+        let side = 10.0;
+        let dock_width = (ui.available_width() - side * 2.0).max(1.0);
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(side);
+            egui::Frame::none()
+                .fill(theme::dock_fill(ui))
+                .stroke(egui::Stroke::new(1.0, theme::dock_border(ui)))
+                .rounding(egui::Rounding::same(theme::RADIUS_DOCK))
+                .shadow(egui::epaint::Shadow {
+                    offset: egui::vec2(0.0, 6.0),
+                    blur: 22.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if ui.visuals().dark_mode {
+                        110
+                    } else {
+                        45
+                    }),
+                })
+                .inner_margin(egui::Margin::symmetric(6.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width((dock_width - 12.0).max(1.0));
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let spacing = ui.spacing().item_spacing.x;
 
         if self.nav_expanded {
             // A thin collapse strip keeps the full grid one tap away while
@@ -763,7 +790,7 @@ impl App {
                         let response = icons::nav_button(
                             ui,
                             width,
-                            42.0,
+                            theme::TOUCH_MIN,
                             *icon_kind,
                             label,
                             self.tab == *tab,
@@ -789,7 +816,7 @@ impl App {
                     let response = icons::nav_button(
                         ui,
                         width,
-                        42.0,
+                        theme::TOUCH_MIN,
                         *icon_kind,
                         label,
                         self.tab == *tab,
@@ -803,7 +830,7 @@ impl App {
                 let response = icons::nav_button(
                     ui,
                     width,
-                    42.0,
+                    theme::TOUCH_MIN,
                     Icon::ChevronUp,
                     strings.pick("All", "Tümü", "Все"),
                     false,
@@ -816,10 +843,11 @@ impl App {
             });
         }
 
-        // Keep the navigation row above the Android system navigation bar.
-        // The NativeActivity is fullscreen, but the system still owns the
-        // bottom 48dp for gestures / three-button navigation.
-        ui.add_space(48.0 / self.settings.ui_scale.clamp(0.8, 1.5));
+                });
+        });
+
+        // Keep the floating dock above the Android system navigation bar.
+        ui.add_space(system_bar + 8.0);
     }
 
     fn add_account_section(&mut self, ui: &mut egui::Ui, strings: &Strings) {
@@ -1290,6 +1318,10 @@ impl App {
         let color = status_color(ui, &status);
         let mut action: Option<Action> = None;
 
+        let active_count = accounts
+            .iter()
+            .filter(|account| account.status.to_lowercase().contains("boost"))
+            .count();
         egui::Frame::none()
             .fill(Color32::from_rgba_unmultiplied(
                 accent.r(),
@@ -1301,8 +1333,8 @@ impl App {
                 1.0_f32,
                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70),
             ))
-            .rounding(14.0)
-            .inner_margin(egui::Margin::same(12.0))
+            .rounding(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::same(theme::SPACE_M))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
@@ -1314,12 +1346,46 @@ impl App {
                     .size(11.0)
                     .color(muted(ui)),
                 );
-                ui.label(
-                    RichText::new(localize_status(strings, &status))
-                        .size(20.0)
-                        .strong()
-                        .color(color),
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(localize_status(strings, &status))
+                            .size(22.0)
+                            .strong()
+                            .color(color),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("{active_count}/{}", accounts.len()))
+                                    .size(theme::FONT_CAPTION)
+                                    .color(color),
+                            );
+                        },
+                    );
+                });
+                // A thin bar makes the boost ratio readable at a glance.
+                let track = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40);
+                let ratio = if accounts.is_empty() {
+                    0.0
+                } else {
+                    active_count as f32 / accounts.len() as f32
+                };
+                let (bar, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 5.0),
+                    egui::Sense::hover(),
                 );
+                ui.painter()
+                    .rect_filled(bar, egui::Rounding::same(3.0), track);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        bar.min,
+                        egui::vec2(bar.width() * ratio, bar.height()),
+                    ),
+                    egui::Rounding::same(3.0),
+                    color,
+                );
+                ui.add_space(theme::SPACE_XS);
                 let message = crate::config_message();
                 if !message.is_empty() {
                     ui.label(RichText::new(message).size(11.0).color(accent));
@@ -1483,46 +1549,29 @@ impl App {
             .filter_map(|account| account.total_items)
             .sum();
 
-        let card_width = ((ui.available_width() - 8.0) / 2.0).max(120.0);
-        egui::Grid::new("dashboard_stat_grid")
-            .num_columns(2)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                stat_card(
-                    ui,
-                    card_width,
-                    Icon::Users,
-                    &active_accounts.to_string(),
-                    strings.pick("Active accounts", "Aktif hesap", "Активные"),
-                    accent,
-                );
-                stat_card(
-                    ui,
-                    card_width,
-                    Icon::Play,
-                    &parallel_games.to_string(),
-                    strings.pick("Parallel games", "Paralel oyun", "Параллельные игры"),
-                    theme::success(ui),
-                );
-                ui.end_row();
-                stat_card(
-                    ui,
-                    card_width,
-                    Icon::Drop,
-                    &remaining_drops.to_string(),
-                    strings.pick("Remaining drops", "Kalan drop", "Осталось дропов"),
-                    theme::warning(ui),
-                );
-                stat_card(
-                    ui,
-                    card_width,
-                    Icon::Box,
-                    &inventory_total.to_string(),
-                    strings.pick("Inventory items", "Envanter eşyası", "Предметы"),
-                    accent,
-                );
-                ui.end_row();
+        ui.horizontal_wrapped(|ui| {
+            let parallel_text = format!(
+                "{} {}",
+                parallel_games,
+                strings.pick("parallel", "paralel", "паралл.")
+            );
+            ui.add(Chip {
+                icon: Icon::Play,
+                text: &parallel_text,
+                color: theme::success(ui),
             });
+            let drops_text = format!(
+                "{} {}",
+                remaining_drops,
+                strings.pick("drops left", "drop kaldı", "дропов")
+            );
+            ui.add(Chip {
+                icon: Icon::Drop,
+                text: &drops_text,
+                color: theme::warning(ui),
+            });
+        });
+
 
         ui.add_space(8.0);
         section(
